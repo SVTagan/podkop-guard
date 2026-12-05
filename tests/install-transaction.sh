@@ -33,6 +33,7 @@ case "$1" in
     update) printf 'opkg update\n' >> "$MOCK_PKG_LOG"; exit 0 ;;
     install)
         printf 'opkg install %s\n' "$2" >> "$MOCK_PKG_LOG"
+        [ "${MOCK_PKG_INSTALL_FAIL:-0}" = 0 ] || exit 7
         : > "$MOCK_PKG_DIR/$2"
         exit 0 ;;
     *) exit 9 ;;
@@ -137,6 +138,7 @@ case "${1:-}" in
     enabled) [ -f "$MOCK_STATE/enabled" ] ;;
     stop)
         printf 'stop:%s\n' "$MODE" >> "$MOCK_SERVICE_LOG"
+        [ "${MOCK_INIT_FAIL_STOP:-none}" != "$MODE" ] || exit 7
         rm -f "$MOCK_STATE/running"
         ;;
     start)
@@ -156,6 +158,30 @@ case "${1:-}" in
 esac
 SH
 sed 's/^MODE=old$/MODE=new/' "$fixture/old_init" > "$fixture/new_init"
+# Fail only the targeted copy, or deliver a real TERM after the
+# successful first rename. The installer itself has no new fault hooks.
+export MOCK_REAL_CP="$(command -v cp)" MOCK_REAL_MV="$(command -v mv)"
+cat > "$mock/cp" <<'SH'
+#!/bin/sh
+case "${MOCK_COPY_FAIL:-none}:$*" in
+    stage:*"/etc/init.d/podkop-guard.stage."*)
+        printf partial > "$2"
+        exit 1 ;;
+    restore:*"/usr/bin/podkop-guard.rollback."*)
+        exit 1 ;;
+esac
+exec "$MOCK_REAL_CP" "$@"
+SH
+cat > "$mock/mv" <<'SH'
+#!/bin/sh
+"$MOCK_REAL_MV" "$@" || exit $?
+if [ "${MOCK_INTERRUPT_AFTER_WORKER:-0}" = 1 ]; then
+    case "$2" in
+        "$PODKOP_GUARD_INSTALL_TEST_ROOT"/usr/bin/podkop-guard.stage.*)
+            kill -TERM "$PPID" ;;
+    esac
+fi
+SH
 chmod +x "$mock"/* "$fixture"/* "$tmp/apk-stub"
 
 export MOCK_FIXTURE="$fixture"
@@ -271,6 +297,111 @@ export MOCK_INIT_FAIL_START_NEW
 assert_files old
 assert_state 1 1
 ok 'rollback_when_new_service_fails'
+
+# Negative install/rollback safety. Verify actual preserved backups on
+# incomplete rollback, not just error messages. Remove lab backups only.
+export MOCK_INIT_FAIL_STOP=none MOCK_COPY_FAIL=none
+export MOCK_PKG_INSTALL_FAIL=0 MOCK_INTERRUPT_AFTER_WORKER=0
+check_retained_backups() {
+    recovery_dir=$(printf '%s\n' "$output" |
+        sed -n 's/^.*backups preserved at \(\/tmp\/podkop-guard\.install\.[A-Za-z0-9]*\)\.$/\1/p')
+    case "$recovery_dir" in
+        /tmp/podkop-guard.install.*) ;;
+        *) printf '%s\n' "$output" >&2; exit 1 ;;
+    esac
+    [ -d "$recovery_dir" ]
+    cmp "$fixture/old_worker" "$recovery_dir/worker.previous"
+    cmp "$fixture/old_init" "$recovery_dir/init.previous"
+    rm -rf "$recovery_dir"
+}
+
+setup 1 1 1
+MOCK_INIT_FAIL_STOP=old
+run_install
+MOCK_INIT_FAIL_STOP=none
+[ "$result" -ne 0 ]
+assert_files old
+assert_state 1 1
+assert_lkg
+assert_no_stage
+[ "$(cat "$MOCK_SERVICE_LOG")" = "$(printf 'stop:old\nstop:old')" ]
+printf '%s\n' "$output" | grep -Fq 'refusing to replace its files during rollback'
+check_retained_backups
+ok 'refused_stop_preserves_live_old_pair'
+
+setup 1 1 1
+MOCK_INIT_FAIL_STOP=new
+export PODKOP_GUARD_TEST_FAILURE=after_start
+run_install
+unset PODKOP_GUARD_TEST_FAILURE
+MOCK_INIT_FAIL_STOP=none
+[ "$result" -ne 0 ]
+assert_files new
+assert_state 1 1
+assert_lkg
+assert_no_stage
+! grep -q '^start:old$' "$MOCK_SERVICE_LOG" || exit 1
+printf '%s\n' "$output" | grep -Fq 'refusing to replace its files during rollback'
+check_retained_backups
+ok 'rollback_refused_stop_preserves_live_new_pair'
+
+setup 1 1 1
+MOCK_COPY_FAIL=restore
+export PODKOP_GUARD_TEST_FAILURE=after_start
+run_install
+unset PODKOP_GUARD_TEST_FAILURE
+MOCK_COPY_FAIL=none
+[ "$result" -ne 0 ]
+grep -q 'fixture=new-worker' "$root/usr/bin/podkop-guard"
+grep -q '^MODE=old$' "$root/etc/init.d/podkop-guard"
+assert_state 0 0
+assert_lkg
+assert_no_stage
+! grep -q '^start:old$' "$MOCK_SERVICE_LOG" || exit 1
+printf '%s\n' "$output" | grep -Fq 'refusing to restart Guard'
+check_retained_backups
+ok 'incomplete_restore_never_starts_mixed_pair'
+
+setup 1 1 1
+MOCK_COPY_FAIL=stage
+run_install
+MOCK_COPY_FAIL=none
+[ "$result" -ne 0 ]
+assert_files old
+assert_state 1 1
+assert_lkg
+assert_no_stage
+[ ! -s "$MOCK_SERVICE_LOG" ]
+printf '%s\n' "$output" | grep -Fq 'Cannot stage init on target overlay'
+ok 'partial_stage_write_leaves_old_service_untouched'
+
+setup 1 1 1
+MOCK_MISSING_JQ=1
+MOCK_PKG_INSTALL_FAIL=1
+run_install
+MOCK_MISSING_JQ=0
+MOCK_PKG_INSTALL_FAIL=0
+[ "$result" -ne 0 ]
+assert_files old
+assert_state 1 1
+assert_lkg
+assert_no_stage
+[ ! -s "$MOCK_SERVICE_LOG" ]
+grep -Fxq 'opkg install jq' "$MOCK_PKG_LOG"
+printf '%s\n' "$output" | grep -Fq 'jq installation failed'
+ok 'dependency_install_failure_leaves_old_service_untouched'
+
+setup 1 1 1
+MOCK_INTERRUPT_AFTER_WORKER=1
+run_install
+MOCK_INTERRUPT_AFTER_WORKER=0
+[ "$result" -eq 143 ]
+assert_files old
+assert_state 1 1
+assert_lkg
+assert_no_stage
+printf '%s\n' "$output" | grep -Fq 'Original Guard files and service state restored'
+ok 'real_term_after_worker_rename_rolls_back'
 
 # Never disturb a functioning old instance on failed download.
 setup 1 1 1

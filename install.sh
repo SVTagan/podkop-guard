@@ -236,10 +236,22 @@ rollback_update() {
 
     # After the old init was stopped and files swapped, the new process must
     # be stopped before its executable is restored. Never disturb Podkop.
-    stop_service || ok=0
-    restore_file "$WORKER_DST" "$BACKUP_WORKER" "$HAD_WORKER" || ok=0
-    restore_file "$INIT_DST" "$BACKUP_INIT" "$HAD_INIT" || ok=0
-    apply_service_state "$WAS_RUNNING" "$WAS_ENABLED" || ok=0
+    if ! stop_service; then
+        ok=0
+        warn "Guard could not be stopped; refusing to replace its files during rollback."
+    else
+        restore_file "$WORKER_DST" "$BACKUP_WORKER" "$HAD_WORKER" || ok=0
+        restore_file "$INIT_DST" "$BACKUP_INIT" "$HAD_INIT" || ok=0
+        if [ "$ok" -eq 1 ]; then
+            apply_service_state "$WAS_RUNNING" "$WAS_ENABLED" || ok=0
+        else
+            warn "Prior file pair could not be restored; refusing to restart Guard."
+            if [ -x "$INIT_DST" ]; then
+                "$INIT_DST" disable >/dev/null 2>&1 ||
+                    warn "Could not disable Guard after incomplete file restoration."
+            fi
+        fi
+    fi
     ROLLBACK_IN_PROGRESS=0
 
     if [ "$ok" -eq 1 ]; then
