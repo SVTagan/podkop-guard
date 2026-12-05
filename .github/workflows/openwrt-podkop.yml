@@ -1,4 +1,4 @@
-name: Upstream Podkop package feasibility (24.10 and 25.12)
+name: Upstream Podkop runtime (24.10 and 25.12)
 
 on:
   push:
@@ -6,6 +6,9 @@ on:
       - feature/watchdog-observe-only
     paths:
       - tests/openwrt-podkop-install.sh
+      - tests/openwrt-podkop-runtime.sh
+      - tests/podkop-lab-peer.py
+      - podkop-guard
       - tests/openwrt-qemu.py
       - tests/openwrt-vm-common.sh
       - .github/workflows/openwrt-podkop.yml
@@ -79,12 +82,25 @@ jobs:
           curl -fL --retry 3 "https://github.com/itdoginfo/podkop/releases/download/0.7.24/$asset" -o "vm-input/$asset"
           printf '%s  %s\n' "$digest" "vm-input/$asset" | sha256sum -c -
           sh -n tests/openwrt-podkop-install.sh
+          sh -n tests/openwrt-podkop-runtime.sh
+          python3 -m py_compile tests/podkop-lab-peer.py
           python3 -m py_compile tests/openwrt-qemu.py
-          cp tests/openwrt-vm-common.sh tests/openwrt-podkop-install.sh vm-input/
+          cp tests/openwrt-vm-common.sh tests/openwrt-podkop-install.sh tests/openwrt-podkop-runtime.sh podkop-guard vm-input/
           truncate -s 16M openwrt-test-bundle.img
           mkfs.ext4 -F -q -d vm-input openwrt-test-bundle.img
-      - name: Install genuine upstream package in disposable OpenWrt
+      - name: Verify genuine upstream runtime in disposable OpenWrt
         env:
           VM_RELEASE: ${{ matrix.release }}
         run: |
-          /usr/bin/python3 tests/openwrt-qemu.py openwrt.img "$VM_RELEASE" podkop-install
+          set -eu
+          python3 -u tests/podkop-lab-peer.py > peer.log 2>&1 &
+          peer=$!
+          trap 'kill "$peer" 2>/dev/null || :; wait "$peer" 2>/dev/null || :; cat peer.log' EXIT
+          for i in $(seq 1 10); do
+            grep -Fxq LAB_PEER_READY peer.log && break
+            kill -0 "$peer"
+            sleep 1
+          done
+          grep -Fxq LAB_PEER_READY peer.log
+          /usr/bin/python3 tests/openwrt-qemu.py openwrt.img "$VM_RELEASE" podkop-runtime
+          grep -Fxq PASS_LAB_PEER_FIXED_TARGET peer.log
