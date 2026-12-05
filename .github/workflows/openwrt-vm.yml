@@ -18,6 +18,7 @@ on:
       - tests/watchdog-monitor.sh
       - tests/watchdog-deadline.sh
       - tests/openwrt-multi-srs-e2e.sh
+      - tests/cache-restore-safety.sh
       - podkop-guard
       - install.sh
       - uninstall.sh
@@ -80,7 +81,7 @@ jobs:
           set -eu
           mkdir -p vm-input
           cp install.sh uninstall.sh podkop-guard podkop-guard.init tests/openwrt-vm-common.sh vm-input/
-          cp tests/openwrt-installer-e2e.sh tests/openwrt-real-worker-e2e.sh tests/openwrt-multi-srs-e2e.sh vm-input/
+          cp tests/openwrt-installer-e2e.sh tests/openwrt-real-worker-e2e.sh tests/openwrt-multi-srs-e2e.sh tests/cache-restore-safety.sh vm-input/
           cp tests/watchdog-check.sh tests/watchdog-monitor.sh tests/watchdog-procd.sh tests/nft-structure-fixture.json vm-input/
           cp tests/watchdog-research.sh vm-input/
           cp tests/watchdog-deadline.sh tests/openwrt-procd-lifecycle-e2e.sh tests/openwrt-real-fakeip-e2e.sh vm-input/

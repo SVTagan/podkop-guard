@@ -36,6 +36,7 @@ jobs:
           sh -n tests/watchdog-init.sh
           sh -n tests/install-transaction.sh
           sh -n tests/srs-compat.sh
+          sh -n tests/cache-restore-safety.sh
           sh -n install.sh
           sh -n uninstall.sh
           sh -n tests/uninstall-safety.sh
@@ -56,3 +57,4 @@ jobs:
           sh tests/install-transaction.sh ./install.sh
           sh tests/uninstall-safety.sh ./uninstall.sh
           sh tests/srs-compat.sh ./podkop-guard
+          sh tests/cache-restore-safety.sh ./podkop-guard

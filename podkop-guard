@@ -699,6 +699,39 @@ derive_subnets() {
     return "$rc"
 }
 
+restore_cache_file() {
+    local staged
+
+    mkdir -p "${CACHE_RUNTIME%/*}" || {
+        err "cache restore failed: cannot create runtime directory"
+        return 1
+    }
+    if [ -L "$CACHE_RUNTIME" ] || { [ -e "$CACHE_RUNTIME" ] && [ ! -f "$CACHE_RUNTIME" ]; }; then
+        err "cache restore failed: unexpected runtime cache file type"
+        return 1
+    fi
+    staged="$(mktemp "${CACHE_RUNTIME%/*}/.podkop-guard-cache.XXXXXX")" || {
+        err "cache restore failed: cannot stage cache snapshot"
+        return 1
+    }
+    if ! cp "$CACHE_LKG" "$staged" || [ ! -s "$staged" ] || ! chmod 0600 "$staged"; then
+        rm -f "$staged"
+        err "cache restore failed: cannot prepare cache snapshot"
+        return 1
+    fi
+    # Narrow the race with a normal start; this is not a Podkop lifecycle lock.
+    if pidof sing-box >/dev/null 2>&1; then
+        rm -f "$staged"
+        err "cache restore failed: sing-box started during preparation"
+        return 1
+    fi
+    if ! mv -fT "$staged" "$CACHE_RUNTIME"; then
+        rm -f "$staged"
+        err "cache restore failed: cannot replace runtime cache"
+        return 1
+    fi
+}
+
 cache_restore() {
     [ -s "$CACHE_LKG" ] || {
         err "persistent cache snapshot not found: $CACHE_LKG"
@@ -710,9 +743,7 @@ cache_restore() {
         return 1
     fi
 
-    mkdir -p /tmp/sing-box || return 1
-    cp "$CACHE_LKG" "$CACHE_RUNTIME" || return 1
-    chmod 0600 "$CACHE_RUNTIME"
+    restore_cache_file || return 1
     log "restored cache snapshot to $CACHE_RUNTIME"
 }
 
@@ -735,16 +766,7 @@ boot_restore() {
         return 0
     fi
 
-    mkdir -p /tmp/sing-box || {
-        err "boot restore failed: cannot create /tmp/sing-box"
-        return 1
-    }
-
-    cp "$CACHE_LKG" "$CACHE_RUNTIME" || {
-        err "boot restore failed: cannot copy persistent cache"
-        return 1
-    }
-    chmod 0600 "$CACHE_RUNTIME"
+    restore_cache_file || return 1
     log "restored persistent sing-box cache snapshot before Podkop startup"
     return 0
 }

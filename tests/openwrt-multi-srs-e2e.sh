@@ -201,4 +201,75 @@ grep -q 'cannot download required Community SRS: not-a-real-category' "$TEST_DIR
 verify_unchanged
 echo PASS_REAL_MISSING_SOURCE_REJECTED
 
+
+# Test the production restore commands against the actual seeded bbolt cache.
+# Simulate a lost runtime cache, not a physical power cycle. No remote HTTP
+# fixture remains available during the subsequent real sing-box startup.
+kill "$SING_PID"
+wait "$SING_PID" || :
+SING_PID=""
+kill "$HTTP_PID"
+wait "$HTTP_PID" || :
+HTTP_PID=""
+! pidof sing-box >/dev/null 2>&1 || exit 1
+if curl -4 -fsS --max-time 2 http://127.0.0.1:18877/block.srs \
+    -o "$TEST_DIR/unexpected-download"; then
+    echo 'FAIL: SRS fixture server still available' >&2
+    exit 1
+fi
+boot_state="$TEST_DIR/boot-lkg"
+mkdir -p "$boot_state"
+cp /tmp/sing-box/cache.db "$boot_state/cache.db"
+test -s "$boot_state/cache.db"
+chmod 0600 "$boot_state/cache.db"
+sha256sum "$boot_state/cache.db" > "$TEST_DIR/boot-lkg.sha256"
+printf 'VM_BOOT_CACHE_BYTES=%s\n' "$(wc -c < "$boot_state/cache.db")"
+rm -f /tmp/sing-box/cache.db
+PODKOP_GUARD_DIR="$boot_state" sh /mnt/pg-bundle/podkop-guard boot-restore \
+    > "$TEST_DIR/boot-restore.log" 2>&1
+grep -Fq 'restored persistent sing-box cache snapshot before Podkop startup' "$TEST_DIR/boot-restore.log"
+cmp -s "$boot_state/cache.db" /tmp/sing-box/cache.db
+test "$(stat -c %a /tmp/sing-box/cache.db)" = 600
+for staged in /tmp/sing-box/.podkop-guard-cache.*; do
+    [ ! -e "$staged" ] && [ ! -L "$staged" ] || exit 1
+done
+echo PASS_VM_COLD_CACHE_RESTORE
+
+sing-box run -c "$TEST_DIR/seed.json" > "$TEST_DIR/restored-start.log" 2>&1 &
+SING_PID=$!
+i=0
+while ! grep -q 'sing-box started' "$TEST_DIR/restored-start.log"; do
+    if ! kill -0 "$SING_PID" 2>/dev/null || [ "$i" -ge 35 ]; then
+        tail -n 60 "$TEST_DIR/restored-start.log" >&2
+        echo 'FAIL: restored cache did not permit offline startup' >&2
+        exit 1
+    fi
+    sleep 1
+    i=$((i + 1))
+done
+kill -0 "$SING_PID"
+echo PASS_VM_COLD_CACHE_OFFLINE_START
+
+# Normal init start when sing-box is already active must not replace the
+# open cache file. Its contents can legitimately change, so check the inode.
+inode=$(stat -c %i /tmp/sing-box/cache.db)
+PODKOP_GUARD_DIR="$boot_state" sh /mnt/pg-bundle/podkop-guard boot-restore \
+    > "$TEST_DIR/live-restore.log" 2>&1
+grep -Fq 'boot restore skipped: sing-box is already running' "$TEST_DIR/live-restore.log"
+if PODKOP_GUARD_DIR="$boot_state" sh /mnt/pg-bundle/podkop-guard cache-restore \
+    > "$TEST_DIR/live-manual.log" 2>&1; then
+    echo 'FAIL: manual restore accepted live cache' >&2
+    exit 1
+fi
+grep -Fq 'refusing to overwrite its live cache' "$TEST_DIR/live-manual.log"
+test "$inode" = "$(stat -c %i /tmp/sing-box/cache.db)"
+kill -0 "$SING_PID"
+sha256sum -c "$TEST_DIR/boot-lkg.sha256"
+verify_unchanged
+echo PASS_VM_NORMAL_START_CACHE_UNTOUCHED
+
+# Run the same failure matrix on real BusyBox ash using isolated paths.
+sh /mnt/pg-bundle/cache-restore-safety.sh /mnt/pg-bundle/podkop-guard
+echo PASS_VM_CACHE_RESTORE_FAILURES
+
 echo OPENWRT_MULTI_SRS_CACHE_E2E_PASS
