@@ -291,4 +291,7 @@ echo PASS_VM_REAL_LKG_REFRESH_LEASE
 sh /mnt/pg-bundle/lkg-refresh-safety.sh /mnt/pg-bundle/podkop-guard
 echo PASS_VM_LKG_REFRESH_OWNERSHIP
 
+sh /mnt/pg-bundle/cache-validator-safety.sh /mnt/pg-bundle/podkop-guard
+echo PASS_VM_CACHE_VALIDATOR_TERMINATION
+
 echo OPENWRT_MULTI_SRS_CACHE_E2E_PASS

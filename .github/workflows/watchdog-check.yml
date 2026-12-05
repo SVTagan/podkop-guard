@@ -38,6 +38,7 @@ jobs:
           sh -n tests/srs-compat.sh
           sh -n tests/cache-restore-safety.sh
           sh -n tests/lkg-refresh-safety.sh
+          sh -n tests/cache-validator-safety.sh
           sh -n install.sh
           sh -n uninstall.sh
           sh -n tests/uninstall-safety.sh
@@ -60,3 +61,4 @@ jobs:
           sh tests/srs-compat.sh ./podkop-guard
           sh tests/cache-restore-safety.sh ./podkop-guard
           sh tests/lkg-refresh-safety.sh ./podkop-guard
+          sh tests/cache-validator-safety.sh ./podkop-guard

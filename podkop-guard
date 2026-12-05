@@ -366,8 +366,62 @@ build_expected_rulesets_json() {
     ' > "$output"
 }
 
+# Inspect only the direct cache validator child. Return 0 live, 1 gone,
+# 2 unverified. Keep the start ticks across observations to reject PID reuse.
+cache_validator_state() {
+    local pid="$1" line
+    if ! { IFS= read -r line < "/proc/$pid/stat"; } 2>/dev/null; then
+        kill -0 "$pid" 2>/dev/null && return 2
+        return 1
+    fi
+    [ "${line%% *}" = "$pid" ] || return 2
+    case "$line" in *') '*) ;; *) return 2 ;; esac
+    set -- ${line##*) }
+    [ "$#" -ge 20 ] || return 2
+    [ "$2" = "$$" ] || return 1
+    case "${20}" in ''|*[!0-9]*) return 2 ;; esac
+    [ -z "$CACHE_VALIDATOR_BIRTH" ] || [ "$CACHE_VALIDATOR_BIRTH" = "${20}" ] || return 1
+    case "$1" in Z|X|x) return 1 ;; R|S|D|T|t|I|W|P) ;; *) return 2 ;; esac
+    CACHE_VALIDATOR_BIRTH=${20}
+}
+
+cache_validator_stop() {
+    local pid="$1" signal rc i
+    for signal in TERM KILL; do
+        rc=0
+        cache_validator_state "$pid" || rc=$?
+        if [ "$rc" -eq 1 ]; then
+            wait "$pid" 2>/dev/null || :
+            return 1
+        fi
+        [ "$rc" -eq 0 ] || break
+        kill "-$signal" "$pid" 2>/dev/null || break
+        i=0
+        while :; do
+            rc=0
+            cache_validator_state "$pid" || rc=$?
+            if [ "$rc" -eq 1 ]; then
+                wait "$pid" 2>/dev/null || :
+                [ "$signal" = TERM ] && return 0
+                warn "cache validator required SIGKILL; rejecting candidate"
+                return 1
+            fi
+            [ "$rc" -eq 0 ] || break 2
+            [ "$i" -lt 3 ] || break
+            sleep 1
+            i=$((i + 1))
+        done
+    done
+    # Do not wait on a possibly live child or remove its workspace. Its
+    # inherited refresh lease prevents a new owner from reusing that workspace.
+    UPDATE_KEEP_WORK=1
+    err "cache validator termination unverified; workspace retained"
+    return 1
+}
+
 validate_cache_candidate() {
-    local candidate test_cache sets_json config log_file pid i
+    local candidate test_cache sets_json config log_file pid i state
+    local CACHE_VALIDATOR_BIRTH=""
 
     candidate="$1"
     test_cache="$UPDATE_WORK/cache-test.db"
@@ -431,16 +485,15 @@ validate_cache_candidate() {
     pid=$!
     i=0
 
-    while [ "$i" -lt "$CACHE_TEST_TIMEOUT" ]; do
-        if grep -q 'sing-box started' "$log_file" 2>/dev/null; then
-            kill "$pid" 2>/dev/null
-            wait "$pid" 2>/dev/null
-            log "candidate cache passed offline cold-start validation"
-            return 0
-        fi
-
-        if ! kill -0 "$pid" 2>/dev/null; then
-            wait "$pid" 2>/dev/null
+    while [ "$i" -lt "$CACHE_TEST_TIMEOUT" ] && [ "$STOP_REQUESTED" -eq 0 ]; do
+        state=0
+        cache_validator_state "$pid" || state=$?
+        if [ "$state" -ne 0 ]; then
+            if [ "$state" -eq 1 ]; then
+                wait "$pid" 2>/dev/null || :
+            else
+                cache_validator_stop "$pid" || :
+            fi
             err "candidate cache failed offline cold-start validation"
             tail -n 12 "$log_file" 2>/dev/null | while IFS= read -r line; do
                 warn "cache-test: $line"
@@ -448,13 +501,23 @@ validate_cache_candidate() {
             return 1
         fi
 
+        if grep -q 'sing-box started' "$log_file" 2>/dev/null; then
+            cache_validator_stop "$pid" || return 1
+            [ "$STOP_REQUESTED" -eq 0 ] || return 1
+            log "candidate cache passed offline cold-start validation"
+            return 0
+        fi
+
         sleep 1
         i=$((i + 1))
     done
 
-    kill "$pid" 2>/dev/null
-    wait "$pid" 2>/dev/null
-    err "candidate cache validation timed out after ${CACHE_TEST_TIMEOUT}s"
+    cache_validator_stop "$pid" || :
+    if [ "$STOP_REQUESTED" -ne 0 ]; then
+        warn "cache validation interrupted by stop request"
+    else
+        err "candidate cache validation timed out after ${CACHE_TEST_TIMEOUT}s"
+    fi
     tail -n 12 "$log_file" 2>/dev/null | while IFS= read -r line; do
         warn "cache-test: $line"
     done
@@ -562,6 +625,7 @@ refresh_snapshot_inner() {
 
     build_ruleset_candidate || return 1
     build_cache_candidate || return 1
+    [ "$STOP_REQUESTED" -eq 0 ] || return 1
 
     if [ "$persist" = "1" ]; then
         persist_candidates || {
@@ -576,7 +640,7 @@ refresh_snapshot_inner() {
 }
 
 refresh_snapshot_locked() {
-    local persist="$1" rc
+    local persist="$1" rc UPDATE_KEEP_WORK=0
 
     flock -n 6 2>/dev/null || {
         err "refresh lease unavailable (busy or error)"
@@ -610,7 +674,9 @@ refresh_snapshot_locked() {
         warn "refresh failed; inspect persistent LKG if commit failed"
     fi
 
-    rm -rf "$UPDATE_WORK" || warn "could not remove refresh workspace"
+    if [ "$UPDATE_KEEP_WORK" -eq 0 ]; then
+        rm -rf "$UPDATE_WORK" || warn "could not remove refresh workspace"
+    fi
     UPDATE_WORK=""
     return "$rc"
 }
