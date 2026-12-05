@@ -2,7 +2,7 @@ name: OpenWrt resource baseline (24.10 and 25.12)
 
 # B6.2e.3 comparison: keep the 44ca2e26 baseline workload and guest
 # settings unchanged; compare measurements for the optimized worker.
-# B6.4f: repeat the unchanged resource workload for final candidate efb04ce6.
+# B6.4f: paired old/current comparison on 24.10.5; unchanged 25.12.6 control.
 
 on:
   push:
@@ -98,11 +98,28 @@ jobs:
           sh -n tests/openwrt-resource-benchmark.sh
           sh -n tests/openwrt-real-fakeip-e2e.sh
       - name: Create isolated read-only resource fixture
+        env:
+          VM_RELEASE: ${{ matrix.release }}
         run: |
           set -eu
           mkdir vm-input
           cp podkop-guard resource-meter tests/openwrt-vm-common.sh tests/openwrt-real-fakeip-e2e.sh vm-input/
           cp tests/openwrt-resource-setup.sh tests/openwrt-resource-benchmark.sh vm-input/
+          if [ "$VM_RELEASE" = 24.10.5 ]; then
+            baseline=ad51cf951c625b87a28c998ee802e4a4684c75de
+            git fetch --no-tags --depth=1 origin "$baseline"
+            test "$(git rev-parse "$baseline:podkop-guard")" = 35336b0b4a7c489dcfa1fe7df051d3f44792b8ff
+            git show "$baseline:podkop-guard" > vm-input/pg-old
+            cp podkop-guard vm-input/pg-new
+            test "$(git hash-object vm-input/pg-old)" = 35336b0b4a7c489dcfa1fe7df051d3f44792b8ff
+            test "$(git hash-object vm-input/pg-new)" = 4293a9ba4a649de235131b5b6be11d71e0bb404c
+            sh -n vm-input/pg-old
+            sh -n vm-input/pg-new
+            chmod 0755 vm-input/pg-old vm-input/pg-new
+            (cd vm-input && sha256sum pg-old pg-new > resource-paired.sha256)
+            cat vm-input/resource-paired.sha256
+            echo "PG_PAIR_BASELINE_SHA=$baseline"
+          fi
           truncate -s 16M openwrt-test-bundle.img
           mkfs.ext4 -F -q -d vm-input openwrt-test-bundle.img
       - name: Measure resource usage inside disposable OpenWrt
@@ -121,5 +138,8 @@ jobs:
               addr2line -f -C -e resource-meter "0x$ip" || :
               objdump -d --start-address="0x$ip" --stop-address="$((16#$ip + 32))" resource-meter || :
             done < meter-fault-ips.log
+          fi
+          if [ "$rc" -eq 0 ] && [ "$VM_RELEASE" = 24.10.5 ]; then
+            grep -q '^PASS_VM_RESOURCE_PAIRED_34X2' resource-serial.log || rc=1
           fi
           exit "$rc"
