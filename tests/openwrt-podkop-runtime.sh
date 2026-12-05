@@ -282,6 +282,113 @@ await_healthy
 [ "$pid" = "$before" ]
 echo PASS_VM_PODKOP_EXTERNAL_PEER_INDEPENDENCE
 
+# B6.3d: characterize expected-running evidence, without granting recovery.
+# Use native procd policy unchanged, and only the verified guest instance.
+phase=respawn_exhaustion
+sha256sum "$config" > "$tmp/config.sha"
+ubus -t 5 call service list '{"name":"sing-box","verbose":true}' > "$tmp/procd"
+policy=$(jq -ec '.["sing-box"].instances["sing-box.main"].respawn |
+    select(type=="object" and (.retry|type=="number") and
+        (.timeout|type=="number") and (.threshold|type=="number"))' "$tmp/procd")
+printf 'VM_PODKOP_NATIVE_POLICY %s\n' "$policy"
+# Bound this laboratory fault sequence; do not modify native settings.
+# Stock tested policy is 3600/5/5. Other policies require a new review.
+[ "$(printf '%s\n' "$policy" | jq -r '[.threshold,.timeout,.retry]|join("/")')" = 3600/5/5 ]
+crash_log='Instance sing-box::sing-box.main s in a crash loop'
+logread > "$tmp/log-before"
+! grep -Fq "$crash_log" "$tmp/log-before" || exit 1
+
+exhausted=0
+attempt=0
+while [ "$attempt" -lt 6 ]; do
+    before=$(native_pid)
+    [ "$before" = "$pid" ]
+    [ "$(readlink -f "/proc/$before/exe")" = /usr/bin/sing-box ]
+    [ "$(uci -q get podkop.settings.shutdown_correctly)" = 0 ]
+    kill -KILL "$before"
+    attempt=$((attempt + 1))
+    since=$(uptime_seconds)
+    while :; do
+        ubus -t 5 call service list '{"name":"sing-box","verbose":true}' > "$tmp/procd"
+        if jq -e '.["sing-box"].instances["sing-box.main"] |
+            type=="object" and .running==false and
+            (has("pid")|not) and (has("respawn")|not)' "$tmp/procd" >/dev/null; then
+            logread > "$tmp/log-after"
+            if grep -Fq "$crash_log" "$tmp/log-after"; then
+                exhausted=1
+                break
+            fi
+        fi
+        next=$(native_pid 2>/dev/null) || next=none
+        if [ "$next" != none ] && [ "$next" != "$before" ]; then
+            pid=$next
+            printf 'VM_PODKOP_EXHAUSTION_STEP attempt=%s before=%s after=%s\n' "$attempt" "$before" "$pid"
+            break
+        fi
+        now=$(uptime_seconds)
+        [ "$((now - since))" -lt 12 ] || exit 1
+        sleep 1
+    done
+    [ "$exhausted" -eq 0 ] || break
+done
+[ "$exhausted" -eq 1 ]
+grep -F "$crash_log" "$tmp/log-after" | tail -n 1
+printf 'VM_PODKOP_EXHAUSTED attempts=%s\n' "$attempt"
+# A stopped instance without respawn is evidence, not proof of intent.
+# Observe longer than the original 5s respawn interval.
+PODKOP_GUARD_WATCH_GRACE=0 PODKOP_GUARD_WATCH_CHANGES_ONLY=0 \
+    sh "$worker" watchdog-monitor 4 2 > "$tmp/monitor"
+cat "$tmp/monitor"
+[ "$(grep -c 'state=UNKNOWN phase=UNKNOWN pid=none streak=0 reason=procd_stopped$' "$tmp/monitor")" -eq 4 ]
+grep -Fxq 'MONITOR_END completed=4 confirmations=0 action=none' "$tmp/monitor"
+[ "$(uci -q get podkop.settings.shutdown_correctly)" = 0 ]
+! pidof sing-box >/dev/null 2>&1 || exit 1
+nft list table inet PodkopTable >/dev/null
+sha256sum -c "$tmp/config.sha"
+echo PASS_VM_PODKOP_NATIVE_RESPAWN_EXHAUSTED
+
+phase=manual_reload_after_exhaustion
+# Only the laboratory operator invokes upstream reload. Guard is passive.
+/usr/bin/podkop reload
+await_healthy
+[ "$(peer_request)" = PG_PODKOP_LAB_PEER_OK ]
+echo PASS_VM_PODKOP_MANUAL_RELOAD_AFTER_EXHAUSTION
+
+phase=manual_sing_box_stop
+# A direct administrator stop is distinct from a full Podkop stop, yet
+# can leave shutdown_correctly=0 and the nft table present.
+/etc/init.d/sing-box stop
+since=$(uptime_seconds)
+while pidof sing-box >/dev/null 2>&1; do
+    now=$(uptime_seconds)
+    [ "$((now - since))" -lt 12 ] || exit 1
+    sleep 1
+done
+[ "$(uci -q get podkop.settings.shutdown_correctly)" = 0 ]
+nft list table inet PodkopTable >/dev/null
+sh "$worker" watchdog-procd-snapshot > "$tmp/snapshot"
+cat "$tmp/snapshot"
+case "$(cat "$tmp/snapshot")" in
+    'PROCD_SNAPSHOT state=UNREGISTERED reason=not_listed action=none') reason=procd_unregistered ;;
+    'PROCD_SNAPSHOT state=STOPPED '*'action=none') reason=procd_stopped ;;
+    *) exit 1 ;;
+esac
+PODKOP_GUARD_WATCH_GRACE=0 PODKOP_GUARD_WATCH_CHANGES_ONLY=0 \
+    sh "$worker" watchdog-monitor 4 2 > "$tmp/monitor"
+cat "$tmp/monitor"
+[ "$(grep -c "state=UNKNOWN phase=UNKNOWN pid=none streak=0 reason=$reason$" "$tmp/monitor")" -eq 4 ]
+grep -Fxq 'MONITOR_END completed=4 confirmations=0 action=none' "$tmp/monitor"
+! pidof sing-box >/dev/null 2>&1 || exit 1
+[ "$(uci -q get podkop.settings.shutdown_correctly)" = 0 ]
+nft list table inet PodkopTable >/dev/null
+printf 'PASS_VM_PODKOP_MANUAL_SING_BOX_STOP reason=%s\n' "$reason"
+
+phase=manual_reload_after_stop
+/usr/bin/podkop reload
+await_healthy
+[ "$(peer_request)" = PG_PODKOP_LAB_PEER_OK ]
+echo PASS_VM_PODKOP_MANUAL_RELOAD_AFTER_STOP
+
 phase=stop
 /etc/init.d/podkop stop
 /etc/init.d/podkop disable
