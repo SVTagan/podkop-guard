@@ -270,8 +270,10 @@ for bad_source in '' "$source_prefix/main" "$source_prefix/v0.2.4" \
     export PODKOP_GUARD_BASE_URL="$pinned_source" MOCK_MISSING_JQ=0
     [ "$result" -ne 0 ]
     case "$output" in *'Development source'*) ;; *) printf '%s\n' "$output" >&2; exit 1 ;; esac
-    [ ! -s "$MOCK_PKG_LOG" ] && [ ! -s "$MOCK_CURL_LOG" ]
-    [ ! -s "$MOCK_SERVICE_LOG" ] && [ ! -s "$MOCK_UCI_LOG" ]
+    [ ! -s "$MOCK_PKG_LOG" ]
+    [ ! -s "$MOCK_CURL_LOG" ]
+    [ ! -s "$MOCK_SERVICE_LOG" ]
+    [ ! -s "$MOCK_UCI_LOG" ]
     assert_files old
     assert_state 1 1
     assert_lkg
@@ -288,7 +290,8 @@ for code in 301 302 307 308 204 000 ''; do
     [ "$result" -ne 0 ]
     case "$output" in *'Init download failed.'*) ;; *) printf '%s\n' "$output" >&2; exit 1 ;; esac
     [ "$(wc -l < "$MOCK_CURL_LOG")" -eq 2 ]
-    [ ! -s "$MOCK_SERVICE_LOG" ] && [ ! -s "$MOCK_UCI_LOG" ]
+    [ ! -s "$MOCK_SERVICE_LOG" ]
+    [ ! -s "$MOCK_UCI_LOG" ]
     assert_files old
     assert_state 1 1
     assert_lkg
