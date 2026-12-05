@@ -556,67 +556,87 @@ prepare_persistent_file() {
     chmod "$mode" "$temp" || return 1
 }
 
+# The fixed private directory is also a refusal marker after an incomplete
+# rollback. Hard links retain the old inodes without copying their contents.
 persist_candidates() {
-    local tmp_srs tmp_subnets tmp_cache rc=0
+    local backup="$STATE_DIR/.refresh-rollback" committed="" cache_touched=0 rc=0
 
     ensure_state_dir || return 1
-
-    tmp_srs="$STATE_DIR/.lkg.srs.new.$$"
-    tmp_subnets="$STATE_DIR/.lkg-subnets.lst.new.$$"
-    tmp_cache="$STATE_DIR/.cache.db.new.$$"
-    persist_candidates_inner "$tmp_srs" "$tmp_subnets" "$tmp_cache" || rc=$?
-    # Remove only this refresh's uncommitted staging files.
-    rm -f "$tmp_srs" "$tmp_subnets" "$tmp_cache" ||
-        warn "could not remove all persistent staging files"
-    return "$rc"
+    if ! mkdir -m 700 "$backup" 2>/dev/null; then
+        err "LKG commit staging unavailable; inspect $backup"
+        return 1
+    fi
+    persist_candidates_inner "$backup" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        if ! persist_rollback "$backup" "$committed" "$cache_touched"; then
+            err "LKG rollback incomplete; retained $backup for manual inspection"
+            return 1
+        fi
+        warn "LKG commit failed; previous files retained or restored"
+    fi
+    if ! rm -rf "$backup"; then
+        err "LKG staging cleanup failed; inspect $backup (commit result=$rc)"
+        return 1
+    fi
+    [ "$rc" -eq 0 ] || return "$rc"
+    log "persistent LKG refresh completed successfully"
+    return 0
 }
 
 persist_candidates_inner() {
-    local tmp_srs="$1" tmp_subnets="$2" tmp_cache="$3"
-    local srs_changed subnets_changed cache_changed
+    local backup="$1" name target mode perms listing changed=""
 
-    srs_changed=1
-    subnets_changed=1
-    cache_changed=1
+    # Prepare every changed file and its old inode before replacing anything.
+    for name in lkg.srs lkg-subnets.lst cache.db; do
+        target="$STATE_DIR/$name"
+        mode=0644; perms=-rw-r--r--
+        if [ "$name" = cache.db ]; then mode=0600; perms=-rw-------; fi
+        if [ -L "$target" ] || { [ -e "$target" ] && [ ! -f "$target" ]; }; then
+            err "unexpected persistent LKG file type: $name"
+            return 1
+        fi
+        if [ -f "$target" ]; then
+            listing=$(LC_ALL=C ls -ldn "$target") || return 1
+            if [ "${listing%% *}" = "$perms" ] && cmp -s "$UPDATE_WORK/$name" "$target"; then
+                if [ "$name" = cache.db ]; then
+                    touch -r "$target" "$backup/cache.timestamp" || return 1
+                fi
+                continue
+            fi
+            ln "$target" "$backup/old.$name" || return 1
+        fi
+        prepare_persistent_file "$UPDATE_WORK/$name" "$backup/.$name.new.$$" "$mode" || return 1
+        changed="$changed $name"
+    done
 
-    [ -f "$LKG_SRS" ] && cmp -s "$UPDATE_WORK/lkg.srs" "$LKG_SRS" && srs_changed=0
-    [ -f "$LKG_SUBNETS" ] && cmp -s "$UPDATE_WORK/lkg-subnets.lst" "$LKG_SUBNETS" && subnets_changed=0
-    [ -f "$CACHE_LKG" ] && cmp -s "$UPDATE_WORK/cache.db" "$CACHE_LKG" && cache_changed=0
-
-    rm -f "$tmp_srs" "$tmp_subnets" "$tmp_cache" || return 1
-
-    if [ "$srs_changed" -eq 1 ]; then
-        prepare_persistent_file "$UPDATE_WORK/lkg.srs" "$tmp_srs" 0644 || return 1
-    fi
-    if [ "$subnets_changed" -eq 1 ]; then
-        prepare_persistent_file "$UPDATE_WORK/lkg-subnets.lst" "$tmp_subnets" 0644 || return 1
-    fi
-    if [ "$cache_changed" -eq 1 ]; then
-        prepare_persistent_file "$UPDATE_WORK/cache.db" "$tmp_cache" 0600 || return 1
-    fi
-
-    sync
-
-    if [ "$srs_changed" -eq 1 ]; then
-        mv "$tmp_srs" "$LKG_SRS" || return 1
-    fi
-    if [ "$subnets_changed" -eq 1 ]; then
-        mv "$tmp_subnets" "$LKG_SUBNETS" || return 1
-    fi
-
-    # cache.db is committed last and serves as the successful-refresh marker.
-    if [ "$cache_changed" -eq 1 ]; then
-        mv "$tmp_cache" "$CACHE_LKG" || return 1
-    else
+    sync || return 1
+    # cache.db remains the last successful-refresh marker.
+    for name in $changed; do
+        mv -fT "$backup/.$name.new.$$" "$STATE_DIR/$name" || return 1
+        committed="$name $committed"
+    done
+    if [ -f "$backup/cache.timestamp" ]; then
+        cache_touched=1
         touch "$CACHE_LKG" || return 1
     fi
+    sync || return 1
+}
 
-    chmod 0644 "$LKG_SRS" "$LKG_SUBNETS" 2>/dev/null
-    chmod 0600 "$CACHE_LKG" 2>/dev/null
-    sync
-
-    log "persistent LKG refresh completed successfully"
-    return 0
+persist_rollback() {
+    local backup="$1" name failed=0
+    # Reverse only completed renames. A previously absent file stays absent.
+    for name in $2; do
+        if [ -f "$backup/old.$name" ]; then
+            mv -fT "$backup/old.$name" "$STATE_DIR/$name" || failed=1
+        else
+            rm -f "$STATE_DIR/$name" || failed=1
+        fi
+    done
+    if [ "$3" -eq 1 ]; then
+        touch -r "$backup/cache.timestamp" "$CACHE_LKG" || failed=1
+    fi
+    if [ -n "$2" ] || [ "$3" -eq 1 ]; then sync || failed=1; fi
+    [ "$failed" -eq 0 ]
 }
 
 refresh_snapshot_inner() {
@@ -650,6 +670,12 @@ refresh_snapshot_locked() {
     # running legacy refresh. Older scripts do not honor the new lease.
     if [ -e "$LEGACY_UPDATE_LOCK" ] || [ -L "$LEGACY_UPDATE_LOCK" ]; then
         err "legacy refresh lock exists; inspect it before refreshing"
+        return 1
+    fi
+
+    if [ "$persist" = 1 ] &&
+       { [ -e "$STATE_DIR/.refresh-rollback" ] || [ -L "$STATE_DIR/.refresh-rollback" ]; }; then
+        err "LKG commit staging unavailable; inspect $STATE_DIR/.refresh-rollback"
         return 1
     fi
 

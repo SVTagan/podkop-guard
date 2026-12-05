@@ -60,7 +60,9 @@ verify_unchanged() {
 
 HTTP_PID=""
 SING_PID=""
+COMMIT_STATE=""
 cleanup() {
+    [ -z "$COMMIT_STATE" ] || rm -rf "$COMMIT_STATE"
     [ -z "$SING_PID" ] || { kill "$SING_PID" 2>/dev/null || true; wait "$SING_PID" 2>/dev/null || true; }
     [ -z "$HTTP_PID" ] || { kill "$HTTP_PID" 2>/dev/null || true; wait "$HTTP_PID" 2>/dev/null || true; }
 }
@@ -201,6 +203,28 @@ grep -q 'cannot download required Community SRS: not-a-real-category' "$TEST_DIR
 verify_unchanged
 echo PASS_REAL_MISSING_SOURCE_REJECTED
 
+# Exercise real persistent replacement over existing files on the guest root
+# filesystem. The original refresh-test sentinels must remain untouched.
+uci -q set podkop.main.community_lists='block cloudflare discord telegram'
+mkdir -m 700 /etc/pg-lkg-commit-e2e
+COMMIT_STATE=/etc/pg-lkg-commit-e2e
+cp "$STATE/lkg.srs" "$STATE/lkg-subnets.lst" "$STATE/cache.db" "$COMMIT_STATE/"
+if ! PODKOP_GUARD_DIR="$COMMIT_STATE" sh /mnt/pg-bundle/podkop-guard refresh \
+    > "$TEST_DIR/commit.log" 2>&1; then
+    cat "$TEST_DIR/commit.log" >&2
+    exit 1
+fi
+grep -Fq 'candidate cache passed offline cold-start validation' "$TEST_DIR/commit.log"
+grep -Fq 'persistent LKG refresh completed successfully' "$TEST_DIR/commit.log"
+sing-box rule-set decompile --output "$TEST_DIR/committed.json" "$COMMIT_STATE/lkg.srs"
+jq -e '.rules | length > 0' "$TEST_DIR/committed.json" >/dev/null
+test -s "$COMMIT_STATE/lkg-subnets.lst"
+test -s "$COMMIT_STATE/cache.db"
+! cmp -s "$STATE/cache.db" "$COMMIT_STATE/cache.db" || exit 1
+test "$(LC_ALL=C ls -ldn "$COMMIT_STATE/cache.db" | awk 'NR==1 {print $1}')" = '-rw-------'
+test ! -e "$COMMIT_STATE/.refresh-rollback"
+verify_unchanged
+echo PASS_VM_REAL_LKG_COMMIT
 
 # Test the production restore commands against the actual seeded bbolt cache.
 # Simulate a lost runtime cache, not a physical power cycle. No remote HTTP
@@ -293,5 +317,8 @@ echo PASS_VM_LKG_REFRESH_OWNERSHIP
 
 sh /mnt/pg-bundle/cache-validator-safety.sh /mnt/pg-bundle/podkop-guard
 echo PASS_VM_CACHE_VALIDATOR_TERMINATION
+
+TMPDIR=/etc sh /mnt/pg-bundle/lkg-commit-safety.sh /mnt/pg-bundle/podkop-guard
+echo PASS_VM_LKG_COMMIT_ROLLBACK
 
 echo OPENWRT_MULTI_SRS_CACHE_E2E_PASS

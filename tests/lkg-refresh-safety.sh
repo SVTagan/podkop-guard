@@ -76,7 +76,7 @@ cp() {
     command cp "$@"
 }
 mv() {
-    case "$PG_MODE:$2" in
+    case "$PG_MODE:$3" in
         rename_fail:*/lkg.srs) return 1 ;;
     esac
     command mv "$@"
@@ -113,6 +113,7 @@ assert_state() {
     [ "$(cat "$state/lkg-subnets.lst")" = "$1-subnets" ]
     [ "$(cat "$state/cache.db")" = "$1-cache" ]
     [ "$(cat "$state/.other.new")" = unrelated ]
+    [ ! -e "$state/.refresh-rollback" ] && [ ! -L "$state/.refresh-rollback" ]
     for file in "$state"/.lkg.srs.new.* "$state"/.lkg-subnets.lst.new.* "$state"/.cache.db.new.*; do
         [ ! -e "$file" ] && [ ! -L "$file" ] || exit 1
     done
@@ -183,6 +184,19 @@ for mode in candidate_fail stage_fail rename_fail flock_fail; do
     run "$mode" refresh
     [ "$rc" -ne 0 ]; assert_state old; assert_clean; ok "$mode"
 done
+
+setup
+mkdir "$state/.refresh-rollback"
+printf 'unresolved\n' > "$state/.refresh-rollback/keep"
+run candidate_fail refresh
+[ "$rc" -ne 0 ]
+grep -Fq 'LKG commit staging unavailable' "$tmp/out"
+assert_clean
+run ok refresh-test
+[ "$rc" -eq 0 ]; assert_clean
+[ "$(cat "$state/.refresh-rollback/keep")" = unresolved ]
+rm -rf "$state/.refresh-rollback"
+assert_state old; ok unresolved_commit_refuses_refresh_but_allows_test
 
 setup
 mkdir -m 700 "$lock" "$lock/work"
