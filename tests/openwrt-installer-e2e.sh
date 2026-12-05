@@ -85,7 +85,7 @@ cat > /tmp/pg-e2e/fixture/new-worker <<'SH'
 VERSION="0.3.0-dev"
 # PG_E2E_NEW_WORKER
 case "${1:-}" in
-    boot-restore) exit 0 ;;
+    boot-restore) printf 'boot-restore\n' >> /tmp/pg-e2e/boot.log; exit 0 ;;
     daemon|watchdog-observe)
         while :; do sleep 30; done ;;
     status) echo "VM fixture: new worker" ;;
@@ -186,5 +186,103 @@ if ubus call service list '{"name":"podkop-guard"}' | grep -q '"watchdog"'; then
     exit 1
 fi
 echo PASS_VM_WATCHDOG_OPT_OUT
+# Automatic LKG is independent: watchdog-only must not call boot-restore
+# or register the LKG daemon. The real init executes a harmless worker.
+assert_instances() {
+    local expect_lkg="$1" expect_watch="$2" svc
+    svc=$(ubus -t 5 call service list '{"name":"podkop-guard"}')
+    if [ "$expect_lkg" = 1 ]; then
+        printf '%s\n' "$svc" | grep -q '"instance1"'
+        /etc/init.d/podkop-guard running instance1
+    else
+        ! printf '%s\n' "$svc" | grep -q '"instance1"' || return 1
+    fi
+    if [ "$expect_watch" = 1 ]; then
+        printf '%s\n' "$svc" | grep -q '"watchdog"'
+        /etc/init.d/podkop-guard running watchdog
+    else
+        ! printf '%s\n' "$svc" | grep -q '"watchdog"' || return 1
+    fi
+    [ "$(cat /etc/podkop-guard/lkg-marker)" = unchanged-LKG ]
+}
+uci -q set podkop_guard.settings.lkg_enabled=0
+uci -q set podkop_guard.settings.watchdog_enabled=1
+uci commit podkop_guard
+: > /tmp/pg-e2e/boot.log
+/etc/init.d/podkop-guard restart
+assert_instances 0 1
+[ ! -s /tmp/pg-e2e/boot.log ]
+sha256sum /etc/config/podkop_guard > /tmp/pg-e2e/flags.sha
+echo PASS_VM_WATCHDOG_ONLY
+
+# Current installer preserves explicit switches, running/enabled state,
+# and LKG. An old-version download is refused, not silently installed.
+sh /mnt/pg-bundle/install.sh >/tmp/pg-e2e/install.log 2>&1 || {
+    cat /tmp/pg-e2e/install.log >&2
+    exit 1
+}
+assert_new
+assert_instances 0 1
+[ ! -s /tmp/pg-e2e/boot.log ]
+sha256sum -c /tmp/pg-e2e/flags.sha
+echo PASS_VM_FEATURE_REINSTALL
+
+cp /tmp/pg-e2e/fixture/new-worker /tmp/pg-e2e/fixture/saved-new
+cp /tmp/pg-e2e/fixture/old-worker /tmp/pg-e2e/fixture/new-worker
+if sh /mnt/pg-bundle/install.sh >/tmp/pg-e2e/wrong-version.log 2>&1; then
+    echo 'FAIL: mismatched older worker accepted' >&2
+    exit 1
+fi
+mv /tmp/pg-e2e/fixture/saved-new /tmp/pg-e2e/fixture/new-worker
+grep -Fq 'Worker version mismatch; expected 0.3.0-dev, got 0.2.4.' /tmp/pg-e2e/wrong-version.log
+assert_new
+assert_instances 0 1
+[ ! -s /tmp/pg-e2e/boot.log ]
+sha256sum -c /tmp/pg-e2e/flags.sha
+echo PASS_VM_MISMATCHED_DOWNGRADE_REFUSED
+
+# Explicit paired legacy fixture restoration, NOT execution of an old
+# release installer. Legacy init cannot honor the new LKG switch.
+# Keep the service stopped and disabled through this laboratory rollback.
+uci -q set podkop_guard.settings.watchdog_enabled=0
+uci commit podkop_guard
+sha256sum /etc/config/podkop_guard > /tmp/pg-e2e/flags.sha
+/etc/init.d/podkop-guard stop
+/etc/init.d/podkop-guard disable
+cp /tmp/pg-e2e/fixture/old-worker /usr/bin/podkop-guard
+cp /tmp/pg-e2e/fixture/old-init /etc/init.d/podkop-guard
+grep -q PG_E2E_OLD_WORKER /usr/bin/podkop-guard
+grep -q PG_E2E_OLD_INIT /etc/init.d/podkop-guard
+! /etc/init.d/podkop-guard enabled || exit 1
+! /etc/init.d/podkop-guard running || exit 1
+assert_instances 0 0
+sha256sum -c /tmp/pg-e2e/flags.sha
+echo PASS_VM_LEGACY_PAIR_RESTORE
+
+# Upgrade again with both switches OFF, retaining stopped/disabled state.
+sh /mnt/pg-bundle/install.sh >/tmp/pg-e2e/install.log 2>&1 || {
+    cat /tmp/pg-e2e/install.log >&2
+    exit 1
+}
+grep -q PG_E2E_NEW_WORKER /usr/bin/podkop-guard
+! /etc/init.d/podkop-guard enabled || exit 1
+! /etc/init.d/podkop-guard running || exit 1
+assert_instances 0 0
+sha256sum -c /tmp/pg-e2e/flags.sha
+/etc/init.d/podkop-guard start
+assert_instances 0 0
+[ ! -s /tmp/pg-e2e/boot.log ]
+echo PASS_VM_BOTH_FEATURES_OFF
+
+# Restore the original boundary for the existing real-worker phase.
+/etc/init.d/podkop-guard stop
+uci -q delete podkop_guard.settings.lkg_enabled
+uci commit podkop_guard
+/etc/init.d/podkop-guard enable
+/etc/init.d/podkop-guard start
+assert_new
+assert_instances 1 0
+grep -Fxq boot-restore /tmp/pg-e2e/boot.log
+echo PASS_VM_AUTOMATIC_LKG_DEFAULT_RESTORED
 /etc/init.d/podkop-guard stop
 echo OPENWRT_INSTALLER_E2E_PASS
