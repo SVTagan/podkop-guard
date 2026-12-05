@@ -3,11 +3,9 @@ set -u
 
 TAG="podkop-guard"
 VERSION="0.3.0-dev"
-# An experimental installer must NOT silently install from a floating ref.
-# The pinned repository SHA must be provided via PODKOP_GUARD_BASE_URL.
-DEFAULT_REF=""
+# Experimental downloads require the canonical repository and an explicit
+# full commit SHA. No floating ref, default, alternate host or mirror.
 BASE_URL="${PODKOP_GUARD_BASE_URL:-}"
-[ -n "$BASE_URL" ] || { printf '[ERROR] The development installer requires a commit-pinned PODKOP_GUARD_BASE_URL.\n' >&2; exit 1; }
 
 # Tests may substitute a fully isolated filesystem tree. In production this
 # variable is unset, so no destination path can change from OpenWrt defaults.
@@ -41,6 +39,16 @@ KEEP_RECOVERY_FILES=0
 info() { printf '[INFO] %s\n' "$*"; }
 warn() { printf '[WARN] %s\n' "$*" >&2; }
 fail() { printf '[ERROR] %s\n' "$*" >&2; exit 1; }
+# Validate before any package query or installation, including preflight.
+SOURCE_PREFIX="https://raw.githubusercontent.com/SVTagan/podkop-guard/"
+case "$BASE_URL" in
+    "$SOURCE_PREFIX"*) source_ref=${BASE_URL#"$SOURCE_PREFIX"} ;;
+    *) fail "Development source must be the canonical GitHub raw URL with a full commit SHA." ;;
+esac
+[ "${#source_ref}" -eq 40 ] || fail "Development source requires a full 40-character commit SHA."
+case "$source_ref" in
+    *[!0123456789abcdef]*) fail "Development source commit SHA must be lowercase hexadecimal." ;;
+esac
 case "$PREFLIGHT_ONLY" in 0|1) ;; *) fail "PODKOP_GUARD_PREFLIGHT_ONLY must be 0 or 1." ;; esac
 case "$SKIP_LUCI" in 0|1) ;; *) fail "PODKOP_GUARD_SKIP_LUCI must be 0 or 1." ;; esac
 
@@ -61,16 +69,11 @@ fi
 info "Detected package manager: $PKG_MANAGER"
 
 fetch() {
-    local url="$1" dst="$2"
-    if command -v curl >/dev/null 2>&1; then
-        curl -q -fsSL "$url" -o "$dst"
-    elif command -v uclient-fetch >/dev/null 2>&1; then
-        uclient-fetch -q -O "$dst" "$url"
-    elif command -v wget >/dev/null 2>&1; then
-        wget -q -O "$dst" "$url"
-    else
-        return 127
-    fi
+    local url="$1" dst="$2" http_code
+    # curl is an existing required package. Ignore curlrc, use HTTPS only,
+    # never follow redirects, and require an actual HTTP 200 response.
+    http_code=$(curl -q -fsS --proto '=https' -w '%{http_code}' -o "$dst" "$url") || return 1
+    [ "$http_code" = 200 ]
 }
 
 pkg_installed() {
@@ -137,7 +140,7 @@ else
     
 fi
 
-for cmd in logger nice sort cmp date mktemp grep tail touch sync sed head cp mv chmod tr; do
+for cmd in curl logger nice sort cmp date mktemp grep tail touch sync sed head cp mv chmod tr; do
     command -v "$cmd" >/dev/null 2>&1 || fail "$cmd is required."
 done
 date -r "$OPENWRT_RELEASE" +%s >/dev/null 2>&1 ||

@@ -64,24 +64,23 @@ SH
 
 cat > "$mock/curl" <<'SH'
 #!/bin/sh
-url=""
-dst=""
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        -o) shift; dst=$1 ;;
-        -*) ;;
-        *) url=$1 ;;
-    esac
-    shift
-done
-[ -n "$url" ] && [ -n "$dst" ] || exit 9
+# Require the exact production transport contract, including no redirect flag.
+[ "$#" -eq 9 ] && [ "$1" = -q ] && [ "$2" = -fsS ] &&
+    [ "$3" = --proto ] && [ "$4" = '=https' ] &&
+    [ "$5" = -w ] && [ "$6" = '%{http_code}' ] &&
+    [ "$7" = -o ] || exit 9
+dst=$8
+url=$9
+printf '%s\n' "$url" >> "$MOCK_CURL_LOG"
 case "$url" in
-    */podkop-guard.init)
+    "$PODKOP_GUARD_BASE_URL/podkop-guard.init")
         [ "${MOCK_DOWNLOAD_FAIL:-0}" = 0 ] || exit 22
-        cp "$MOCK_FIXTURE/new_init" "$dst"
+        cp "$MOCK_FIXTURE/new_init" "$dst" || exit 9
+        printf '%s' "${MOCK_HTTP_STATUS-200}"
         ;;
-    */podkop-guard)
-        cp "$MOCK_FIXTURE/new_worker" "$dst"
+    "$PODKOP_GUARD_BASE_URL/podkop-guard")
+        cp "$MOCK_FIXTURE/new_worker" "$dst" || exit 9
+        printf '200'
         ;;
     *) exit 9 ;;
 esac
@@ -192,7 +191,11 @@ export MOCK_PKG_LOG="$tmp/packages.log"
 export MOCK_PKG_DIR="$tmp/pkg"
 export MOCK_MISSING_JQ=0
 export PODKOP_GUARD_INSTALL_TEST_ROOT="$root"
-export PODKOP_GUARD_BASE_URL="https://fixtures.example.invalid/guard"
+source_prefix="https://raw.githubusercontent.com/SVTagan/podkop-guard"
+source_sha="3600cd9db7c94c173e7287886691b0bd4ff02c40"
+pinned_source="$source_prefix/$source_sha"
+export PODKOP_GUARD_BASE_URL="$pinned_source"
+export MOCK_CURL_LOG="$tmp/curl.log"
 export MOCK_INIT_FAIL_START_NEW=0 MOCK_DOWNLOAD_FAIL=0 MOCK_LUCI=0 MOCK_LUCI_COMMIT_FAIL=0
 PATH="$mock:$PATH"
 export PATH
@@ -203,6 +206,7 @@ setup() {
     rm -rf "$root" "$MOCK_STATE" "$MOCK_PKG_DIR"
     mkdir -p "$root/etc/init.d" "$root/usr/bin" "$MOCK_STATE" "$MOCK_PKG_DIR"
     : > "$MOCK_PKG_LOG"
+    : > "$MOCK_CURL_LOG"
     printf 'DISTRIB_ID=OpenWrt\n' > "$root/etc/openwrt_release"
     printf '#!/bin/sh\nexit 0\n' > "$root/etc/init.d/podkop"
     chmod +x "$root/etc/init.d/podkop"
@@ -248,6 +252,49 @@ assert_no_stage() {
     [ "$(find "$root" -name '*.stage.*' -o -name '*.rollback.*' | wc -l)" -eq 0 ]
 }
 ok() { passed=$((passed + 1)); printf 'PASS %s\n' "$1"; }
+
+# Invalid sources must fail before even attempting package installation,
+# downloads or service/UCI changes. Test-root mode must not bypass the check.
+for bad_source in '' "$source_prefix/main" "$source_prefix/v0.2.4" \
+    "$source_prefix/3600cd9d" \
+    "http://raw.githubusercontent.com/SVTagan/podkop-guard/$source_sha" \
+    "https://fixtures.example.invalid/SVTagan/podkop-guard/$source_sha" \
+    "https://raw.githubusercontent.com/other/podkop-guard/$source_sha" \
+    "$pinned_source/" "$pinned_source?x=1" "$pinned_source#frag" \
+    "$source_prefix/$(printf '%s' "$source_sha" | tr 'a-f' 'A-F')" \
+    "$pinned_source/extra" "$(printf '%s\nx' "$pinned_source")" \
+    "$source_prefix/$(printf '%s' "$source_sha" | sed 's/.$/g/')"; do
+    setup 1 1 1
+    export PODKOP_GUARD_BASE_URL="$bad_source" MOCK_MISSING_JQ=1
+    run_install
+    export PODKOP_GUARD_BASE_URL="$pinned_source" MOCK_MISSING_JQ=0
+    [ "$result" -ne 0 ]
+    case "$output" in *'Development source'*) ;; *) printf '%s\n' "$output" >&2; exit 1 ;; esac
+    [ ! -s "$MOCK_PKG_LOG" ] && [ ! -s "$MOCK_CURL_LOG" ]
+    [ ! -s "$MOCK_SERVICE_LOG" ] && [ ! -s "$MOCK_UCI_LOG" ]
+    assert_files old
+    assert_state 1 1
+    assert_lkg
+    assert_no_stage
+    ok "invalid_source_refused_$passed"
+done
+
+# Even a valid-looking init body from a non-200 response is never installed.
+for code in 301 302 307 308 204 000 ''; do
+    setup 1 1 1
+    export MOCK_HTTP_STATUS="$code"
+    run_install
+    unset MOCK_HTTP_STATUS
+    [ "$result" -ne 0 ]
+    case "$output" in *'Init download failed.'*) ;; *) printf '%s\n' "$output" >&2; exit 1 ;; esac
+    [ "$(wc -l < "$MOCK_CURL_LOG")" -eq 2 ]
+    [ ! -s "$MOCK_SERVICE_LOG" ] && [ ! -s "$MOCK_UCI_LOG" ]
+    assert_files old
+    assert_state 1 1
+    assert_lkg
+    assert_no_stage
+    ok "http_status_${code:-empty}_refused"
+done
 
 # Existing installations: all four running/autostart combinations.
 for states in '0 0' '0 1' '1 0' '1 1'; do

@@ -36,20 +36,20 @@ exec "$PG_VM_REAL_PKG" "$@"
 SH
 cat > /tmp/pg-e2e/bin/curl <<'SH'
 #!/bin/sh
-dest=""
-url=""
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        -o) shift; dest=$1 ;;
-        -*) ;;
-        *) url=$1 ;;
-    esac
-    shift
-done
+# Require the exact production transport contract, including no redirect flag.
+[ "$#" -eq 9 ] && [ "$1" = -q ] && [ "$2" = -fsS ] &&
+    [ "$3" = --proto ] && [ "$4" = '=https' ] &&
+    [ "$5" = -w ] && [ "$6" = '%{http_code}' ] &&
+    [ "$7" = -o ] || exit 9
+dst=$8
+url=$9
 case "$url" in
-    */podkop-guard) cp /tmp/pg-e2e/fixture/new-worker "$dest" ;;
-    */podkop-guard.init)
-        cp /mnt/pg-bundle/podkop-guard.init "$dest" ;;
+    "$PODKOP_GUARD_BASE_URL/podkop-guard")
+        cp /tmp/pg-e2e/fixture/new-worker "$dst" || exit 20
+        printf '200' ;;
+    "$PODKOP_GUARD_BASE_URL/podkop-guard.init")
+        cp /mnt/pg-bundle/podkop-guard.init "$dst" || exit 20
+        printf '%s' "${MOCK_HTTP_STATUS-200}" ;;
     *) echo "unexpected mocked URL: $url" >&2; exit 20 ;;
 esac
 SH
@@ -63,7 +63,7 @@ exit 0
 SH
 chmod +x /tmp/pg-e2e/bin/*
 export PATH="/tmp/pg-e2e/bin:$PATH"
-export PODKOP_GUARD_BASE_URL=https://fixtures.invalid/guard
+export PODKOP_GUARD_BASE_URL=https://raw.githubusercontent.com/SVTagan/podkop-guard/3600cd9db7c94c173e7287886691b0bd4ff02c40
 export PODKOP_GUARD_INSTALL_TEST_ROOT=/
 
 cat > /tmp/pg-e2e/fixture/old-worker <<'SH'
@@ -129,6 +129,23 @@ assert_new() {
 assert_old
 ubus call service list '{"name":"podkop-guard"}' | grep -q '"instance1"'
 echo PASS_VM_OLD_PROCD
+
+# Test source refusal and redirect-body refusal on real procd/ash without
+# altering the existing running service or requesting any network access.
+if PODKOP_GUARD_BASE_URL=https://raw.githubusercontent.com/SVTagan/podkop-guard/main \
+    sh /mnt/pg-bundle/install.sh >/tmp/pg-e2e/source.log 2>&1; then
+    echo 'FAIL: floating source accepted' >&2; exit 1
+fi
+grep -q 'Development source requires a full 40-character commit SHA' /tmp/pg-e2e/source.log
+assert_old
+echo PASS_VM_INSTALL_PINNED_SOURCE
+
+if MOCK_HTTP_STATUS=302 sh /mnt/pg-bundle/install.sh >/tmp/pg-e2e/source.log 2>&1; then
+    echo 'FAIL: redirect response accepted' >&2; exit 1
+fi
+grep -q 'Init download failed.' /tmp/pg-e2e/source.log
+assert_old
+echo PASS_VM_INSTALL_REDIRECT_REFUSED
 
 PODKOP_GUARD_PREFLIGHT_ONLY=1 \
     sh /mnt/pg-bundle/install.sh >/tmp/pg-e2e/preflight.log 2>&1
