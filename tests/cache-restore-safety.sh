@@ -74,7 +74,7 @@ assert_snapshot() { [ "$(cat "$state/cache.db")" = 'validated snapshot' ]; }
 assert_restored() {
     [ "$rc" -eq 0 ] || { cat "$tmp/out"; exit 1; }
     cmp -s "$state/cache.db" "$PG_RUNTIME"
-    [ "$(stat -c %a "$PG_RUNTIME")" = 600 ]
+    [ "$(LC_ALL=C ls -ldn "$PG_RUNTIME" | awk 'NR==1 {print $1}')" = '-rw-------' ]
     assert_snapshot
 }
 assert_previous() {

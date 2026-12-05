@@ -229,7 +229,7 @@ PODKOP_GUARD_DIR="$boot_state" sh /mnt/pg-bundle/podkop-guard boot-restore \
     > "$TEST_DIR/boot-restore.log" 2>&1
 grep -Fq 'restored persistent sing-box cache snapshot before Podkop startup' "$TEST_DIR/boot-restore.log"
 cmp -s "$boot_state/cache.db" /tmp/sing-box/cache.db
-test "$(stat -c %a /tmp/sing-box/cache.db)" = 600
+test "$(LC_ALL=C ls -ldn /tmp/sing-box/cache.db | awk 'NR==1 {print $1}')" = '-rw-------'
 for staged in /tmp/sing-box/.podkop-guard-cache.*; do
     [ ! -e "$staged" ] && [ ! -L "$staged" ] || exit 1
 done
@@ -252,7 +252,14 @@ echo PASS_VM_COLD_CACHE_OFFLINE_START
 
 # Normal init start when sing-box is already active must not replace the
 # open cache file. Its contents can legitimately change, so check the inode.
-inode=$(stat -c %i /tmp/sing-box/cache.db)
+cache_inode() {
+    local listing number
+    listing=$(LC_ALL=C ls -id /tmp/sing-box/cache.db) || return 1
+    number=$(printf '%s\n' "$listing" | awk 'NR==1 {print $1}')
+    case "$number" in ''|*[!0-9]*) return 1 ;; esac
+    printf '%s\n' "$number"
+}
+inode=$(cache_inode)
 PODKOP_GUARD_DIR="$boot_state" sh /mnt/pg-bundle/podkop-guard boot-restore \
     > "$TEST_DIR/live-restore.log" 2>&1
 grep -Fq 'boot restore skipped: sing-box is already running' "$TEST_DIR/live-restore.log"
@@ -262,7 +269,8 @@ if PODKOP_GUARD_DIR="$boot_state" sh /mnt/pg-bundle/podkop-guard cache-restore \
     exit 1
 fi
 grep -Fq 'refusing to overwrite its live cache' "$TEST_DIR/live-manual.log"
-test "$inode" = "$(stat -c %i /tmp/sing-box/cache.db)"
+after_inode=$(cache_inode)
+test "$inode" = "$after_inode"
 kill -0 "$SING_PID"
 sha256sum -c "$TEST_DIR/boot-lkg.sha256"
 verify_unchanged
