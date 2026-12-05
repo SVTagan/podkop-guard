@@ -178,7 +178,8 @@ start_monitor() {
         kill -0 "$monitor_pid" 2>/dev/null || return 1
         now=$(uptime_seconds)
         [ "$((now - since))" -lt 12 ] || return 1
-        sleep 0.1
+        # Stock OpenWrt BusyBox sleep accepts integer seconds only.
+        sleep 1
     done
 }
 
