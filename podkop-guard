@@ -24,7 +24,8 @@ CURL_MAX_TIME="${PODKOP_GUARD_MAX_TIME:-15}"
 NICE_LEVEL="${PODKOP_GUARD_NICE_LEVEL:-10}"
 CACHE_TEST_TIMEOUT="${PODKOP_GUARD_CACHE_TEST_TIMEOUT:-10}"
 
-UPDATE_LOCK="/tmp/podkop-guard-update.lock"
+LEGACY_UPDATE_LOCK="/tmp/podkop-guard-update.lock"
+UPDATE_LOCK="/tmp/podkop-guard-refresh.lock"
 UPDATE_WORK=""
 SYSLOG_MODE="${PODKOP_GUARD_SYSLOG:-0}"
 STOP_REQUESTED=0
@@ -137,39 +138,17 @@ refresh_due() {
     [ "$age" -ge "$REFRESH_INTERVAL" ]
 }
 
-acquire_update_lock() {
-    local old_pid
-
-    if mkdir "$UPDATE_LOCK" 2>/dev/null; then
-        printf '%s\n' "$$" > "$UPDATE_LOCK/pid"
-        return 0
-    fi
-
-    old_pid="$(cat "$UPDATE_LOCK/pid" 2>/dev/null)"
-    if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
-        err "another refresh is already running (pid $old_pid)"
+# A stable inode, never unlinked or explicitly unlocked. The scoped FD is
+# inherited by refresh children, so a killed parent cannot authorize overlap.
+prepare_update_lease() {
+    local lease="$UPDATE_LOCK/lease"
+    need flock || return 1
+    mkdir -m 700 "$UPDATE_LOCK" 2>/dev/null || :
+    if ! guard_private_dir "$UPDATE_LOCK" || [ -L "$lease" ] ||
+       { [ -e "$lease" ] && [ ! -f "$lease" ]; }; then
+        err "refresh lease unavailable"
         return 1
     fi
-
-    rm -rf "$UPDATE_LOCK"
-    if mkdir "$UPDATE_LOCK" 2>/dev/null; then
-        printf '%s\n' "$$" > "$UPDATE_LOCK/pid"
-        warn "removed stale refresh lock"
-        return 0
-    fi
-
-    err "cannot acquire refresh lock"
-    return 1
-}
-
-release_update_lock() {
-    rm -rf "$UPDATE_LOCK"
-}
-
-cleanup_update() {
-    [ -n "$UPDATE_WORK" ] && rm -rf "$UPDATE_WORK"
-    UPDATE_WORK=""
-    release_update_lock
 }
 
 download_srs() {
@@ -515,13 +494,24 @@ prepare_persistent_file() {
 }
 
 persist_candidates() {
-    local tmp_srs tmp_subnets tmp_cache srs_changed subnets_changed cache_changed
+    local tmp_srs tmp_subnets tmp_cache rc=0
 
     ensure_state_dir || return 1
 
     tmp_srs="$STATE_DIR/.lkg.srs.new.$$"
     tmp_subnets="$STATE_DIR/.lkg-subnets.lst.new.$$"
     tmp_cache="$STATE_DIR/.cache.db.new.$$"
+    persist_candidates_inner "$tmp_srs" "$tmp_subnets" "$tmp_cache" || rc=$?
+    # Remove only this refresh's uncommitted staging files.
+    rm -f "$tmp_srs" "$tmp_subnets" "$tmp_cache" ||
+        warn "could not remove all persistent staging files"
+    return "$rc"
+}
+
+persist_candidates_inner() {
+    local tmp_srs="$1" tmp_subnets="$2" tmp_cache="$3"
+    local srs_changed subnets_changed cache_changed
+
     srs_changed=1
     subnets_changed=1
     cache_changed=1
@@ -530,7 +520,7 @@ persist_candidates() {
     [ -f "$LKG_SUBNETS" ] && cmp -s "$UPDATE_WORK/lkg-subnets.lst" "$LKG_SUBNETS" && subnets_changed=0
     [ -f "$CACHE_LKG" ] && cmp -s "$UPDATE_WORK/cache.db" "$CACHE_LKG" && cache_changed=0
 
-    rm -f "$tmp_srs" "$tmp_subnets" "$tmp_cache"
+    rm -f "$tmp_srs" "$tmp_subnets" "$tmp_cache" || return 1
 
     if [ "$srs_changed" -eq 1 ]; then
         prepare_persistent_file "$UPDATE_WORK/lkg.srs" "$tmp_srs" 0644 || return 1
@@ -585,31 +575,51 @@ refresh_snapshot_inner() {
     return 0
 }
 
-refresh_snapshot() {
-    local persist rc
-    persist="$1"
+refresh_snapshot_locked() {
+    local persist="$1" rc
 
-    check_requirements || return 1
-    acquire_update_lock || return 1
-
-    UPDATE_WORK="/tmp/podkop-guard-update.$$"
-    rm -rf "$UPDATE_WORK"
-    mkdir -p "$UPDATE_WORK" || {
-        release_update_lock
-        UPDATE_WORK=""
+    flock -n 6 2>/dev/null || {
+        err "refresh lease unavailable (busy or error)"
         return 1
     }
+    # Do not automatically remove an old-version lock. It may belong to a
+    # running legacy refresh. Older scripts do not honor the new lease.
+    if [ -e "$LEGACY_UPDATE_LOCK" ] || [ -L "$LEGACY_UPDATE_LOCK" ]; then
+        err "legacy refresh lock exists; inspect it before refreshing"
+        return 1
+    fi
+
+    UPDATE_WORK="$UPDATE_LOCK/work"
+    if [ -L "$UPDATE_WORK" ] || { [ -e "$UPDATE_WORK" ] && [ ! -d "$UPDATE_WORK" ]; }; then
+        err "unexpected refresh workspace"
+        UPDATE_WORK=""
+        return 1
+    fi
+    # Reclaim only the one private workspace, and only while holding the lease.
+    if ! rm -rf "$UPDATE_WORK" || ! mkdir -m 700 "$UPDATE_WORK"; then
+        err "cannot prepare refresh workspace"
+        UPDATE_WORK=""
+        return 1
+    fi
 
     log "starting validated LKG refresh"
     refresh_snapshot_inner "$persist"
     rc=$?
 
     if [ "$rc" -ne 0 ]; then
-        warn "refresh failed; existing persistent LKG remains in service"
+        warn "refresh failed; inspect persistent LKG if commit failed"
     fi
 
-    cleanup_update
+    rm -rf "$UPDATE_WORK" || warn "could not remove refresh workspace"
+    UPDATE_WORK=""
     return "$rc"
+}
+
+refresh_snapshot() {
+    check_requirements || return 1
+    prepare_update_lease || return 1
+    # Closing the scoped descriptor releases the lease when all holders exit.
+    refresh_snapshot_locked "$1" 6>>"$UPDATE_LOCK/lease"
 }
 
 verify_lkg() {
@@ -815,7 +825,6 @@ daemon_loop() {
         wait_seconds "$CHECK_INTERVAL"
     done
 
-    cleanup_update
     log "daemon stopped"
     return 0
 }
@@ -1597,7 +1606,7 @@ watch_bounded_wait_quiet() {
 # One kernel-owned slot for every bounded probe (manual and resident).
 # FD 7 MUST remain inherited by the session, diagnostic and its children.
 # Never unlock explicitly or unlink the lock inode, even after SIGKILL.
-watch_bounded_private_dir() {
+guard_private_dir() {
     local listing uid
     [ -d "$1" ] && [ ! -L "$1" ] || return 1
     # Stock OpenWrt disables BusyBox stat. ls -ldn provides mode and
@@ -1611,7 +1620,7 @@ watch_bounded_private_dir() {
 watch_bounded_slot_quiet() {
     local WATCH_BOUND_PID WATCH_BOUND_START
     [ -e "$1" ] || [ -L "$1" ] || return 0
-    watch_bounded_private_dir "$1" && [ -r /proc/self/stat ] || return 1
+    guard_private_dir "$1" && [ -r /proc/self/stat ] || return 1
     # The lease is primary. Preserve a surviving session even if a child
     # unexpectedly closed the inherited descriptor. Incomplete armed
     # metadata is fail-closed, not permission to overwrite the slot.
@@ -1628,7 +1637,7 @@ watch_bounded_slot_quiet() {
 
 watch_bounded_remove_slot() {
     [ -e "$1" ] || [ -L "$1" ] || return 0
-    watch_bounded_private_dir "$1" || return 1
+    guard_private_dir "$1" || return 1
     rm -f "$1/pid" "$1/result" "$1/rc" "$1/expired" "$1/armed" \
         "$1/notify" "$1/arm" "$1/cancel" "$1/finished" \
         "$1/guard" "$1/rc.tmp" "$1/owner" || return 1
@@ -1731,7 +1740,7 @@ watchdog_check_bounded() (
         printf 'WATCHDOG state=UNKNOWN reason=probe_barrier_unavailable\n'; exit 2
     }
     mkdir -m 700 "$lock_root" 2>/dev/null || :
-    watch_bounded_private_dir "$lock_root" && [ ! -L "$lock_file" ] &&
+    guard_private_dir "$lock_root" && [ ! -L "$lock_file" ] &&
         { [ ! -e "$lock_file" ] || [ -f "$lock_file" ]; } || {
         printf 'WATCHDOG state=UNKNOWN reason=probe_barrier_unavailable\n'; exit 2
     }

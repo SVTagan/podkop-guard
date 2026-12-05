@@ -280,4 +280,15 @@ echo PASS_VM_NORMAL_START_CACHE_UNTOUCHED
 sh /mnt/pg-bundle/cache-restore-safety.sh /mnt/pg-bundle/podkop-guard
 echo PASS_VM_CACHE_RESTORE_FAILURES
 
+# The real refresh-test path above must leave only its reusable private lease.
+test -f /tmp/podkop-guard-refresh.lock/lease
+test ! -L /tmp/podkop-guard-refresh.lock/lease
+test ! -e /tmp/podkop-guard-refresh.lock/work
+test ! -L /tmp/podkop-guard-refresh.lock/work
+(flock -n 6) 6>>/tmp/podkop-guard-refresh.lock/lease
+echo PASS_VM_REAL_LKG_REFRESH_LEASE
+
+sh /mnt/pg-bundle/lkg-refresh-safety.sh /mnt/pg-bundle/podkop-guard
+echo PASS_VM_LKG_REFRESH_OWNERSHIP
+
 echo OPENWRT_MULTI_SRS_CACHE_E2E_PASS
