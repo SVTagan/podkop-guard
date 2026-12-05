@@ -6,6 +6,7 @@ INIT="/etc/init.d/podkop-guard"
 WORKER="/usr/bin/podkop-guard"
 STATE_DIR="/etc/podkop-guard"
 RC_DIR="/etc/rc.d"
+LIFECYCLE_LOCK="/tmp/podkop-guard.lifecycle.lock"
 LKG_SUBNETS="$STATE_DIR/lkg-subnets.lst"
 KEEP_LKG="${KEEP_LKG:-0}"
 
@@ -28,6 +29,19 @@ fail() {
 }
 
 case "$KEEP_LKG" in 0|1) ;; *) fail "KEEP_LKG must be 0 or 1." ;; esac
+
+# Serialize only cooperating Guard maintenance scripts. Never reclaim a
+# lock automatically: an interrupted operation may have left partial state.
+release_lifecycle_lock() {
+    rmdir "$LIFECYCLE_LOCK" || warn "Could not release Guard maintenance lock: $LIFECYCLE_LOCK"
+}
+(umask 077; mkdir "$LIFECYCLE_LOCK") 2>/dev/null ||
+    fail "Guard maintenance lock unavailable: $LIFECYCLE_LOCK. Check for active or interrupted maintenance; files retained."
+trap 'release_lifecycle_lock' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
 for cmd in uci ubus jq; do
     command -v "$cmd" >/dev/null 2>&1 || fail "$cmd is required for safe removal."
 done

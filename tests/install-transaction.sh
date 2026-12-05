@@ -200,11 +200,12 @@ export MOCK_INIT_FAIL_START_NEW=0 MOCK_DOWNLOAD_FAIL=0 MOCK_LUCI=0 MOCK_LUCI_COM
 PATH="$mock:$PATH"
 export PATH
 passed=0
+lifecycle_lock="$root/tmp/podkop-guard.lifecycle.lock"
 
 setup() {
     old=$1 running=$2 enabled=$3
     rm -rf "$root" "$MOCK_STATE" "$MOCK_PKG_DIR"
-    mkdir -p "$root/etc/init.d" "$root/usr/bin" "$MOCK_STATE" "$MOCK_PKG_DIR"
+    mkdir -p "$root/etc/init.d" "$root/usr/bin" "$root/tmp" "$MOCK_STATE" "$MOCK_PKG_DIR"
     : > "$MOCK_PKG_LOG"
     : > "$MOCK_CURL_LOG"
     printf 'DISTRIB_ID=OpenWrt\n' > "$root/etc/openwrt_release"
@@ -224,10 +225,16 @@ setup() {
 }
 
 run_install() {
+    expect_unlock=0
+    if [ ! -e "$lifecycle_lock" ] && [ ! -L "$lifecycle_lock" ]; then expect_unlock=1; fi
     set +e
     output=$(sh "$installer" 2>&1)
     result=$?
     set -e
+    if [ "$expect_unlock" = 1 ]; then
+        [ ! -e "$lifecycle_lock" ]
+        [ ! -L "$lifecycle_lock" ]
+    fi
 }
 assert_files() {
     marker=$1
@@ -252,6 +259,38 @@ assert_no_stage() {
     [ "$(find "$root" -name '*.stage.*' -o -name '*.rollback.*' | wc -l)" -eq 0 ]
 }
 ok() { passed=$((passed + 1)); printf 'PASS %s\n' "$1"; }
+
+# Existing objects (including a stale directory and dangling symlink)
+# must never be removed or reclaimed by another install or preflight.
+for shape in directory file symlink; do
+    setup 1 1 1
+    case "$shape" in
+        directory) mkdir "$lifecycle_lock" ;;
+        file) echo retained > "$lifecycle_lock" ;;
+        symlink) ln -s "$root/nonexistent" "$lifecycle_lock" ;;
+    esac
+    for preflight in 0 1; do
+        export PODKOP_GUARD_PREFLIGHT_ONLY="$preflight" MOCK_MISSING_JQ=1
+        run_install
+        [ "$result" -ne 0 ]
+        printf '%s\n' "$output" | grep -Fq 'Guard maintenance lock unavailable'
+        [ ! -s "$MOCK_PKG_LOG" ]
+        [ ! -s "$MOCK_CURL_LOG" ]
+        [ ! -s "$MOCK_UCI_LOG" ]
+        [ ! -s "$MOCK_SERVICE_LOG" ]
+        assert_files old
+        assert_state 1 1
+        assert_lkg
+        assert_no_stage
+        case "$shape" in
+            directory) [ -d "$lifecycle_lock" ] && [ ! -L "$lifecycle_lock" ] || exit 1 ;;
+            file) [ "$(cat "$lifecycle_lock")" = retained ] ;;
+            symlink) [ -L "$lifecycle_lock" ] && [ "$(readlink "$lifecycle_lock")" = "$root/nonexistent" ] || exit 1 ;;
+        esac
+        ok "lifecycle_${shape}_preflight_$preflight"
+    done
+    export PODKOP_GUARD_PREFLIGHT_ONLY=0 MOCK_MISSING_JQ=0
+done
 
 # Invalid sources must fail before even attempting package installation,
 # downloads or service/UCI changes. Test-root mode must not bypass the check.

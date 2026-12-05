@@ -20,6 +20,7 @@ on:
       - tests/openwrt-multi-srs-e2e.sh
       - podkop-guard
       - install.sh
+      - uninstall.sh
       - podkop-guard.init
       - .github/workflows/openwrt-vm.yml
   workflow_dispatch:
@@ -78,7 +79,7 @@ jobs:
         run: |
           set -eu
           mkdir -p vm-input
-          cp install.sh podkop-guard podkop-guard.init tests/openwrt-vm-common.sh vm-input/
+          cp install.sh uninstall.sh podkop-guard podkop-guard.init tests/openwrt-vm-common.sh vm-input/
           cp tests/openwrt-installer-e2e.sh tests/openwrt-real-worker-e2e.sh tests/openwrt-multi-srs-e2e.sh vm-input/
           cp tests/watchdog-check.sh tests/watchdog-monitor.sh tests/watchdog-procd.sh tests/nft-structure-fixture.json vm-input/
           cp tests/watchdog-research.sh vm-input/

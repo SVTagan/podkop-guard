@@ -45,6 +45,15 @@ dst=$8
 url=$9
 case "$url" in
     "$PODKOP_GUARD_BASE_URL/podkop-guard")
+        if [ "${PG_LOCK_TEST_PAUSE:-0}" = 1 ]; then
+            : > /tmp/pg-e2e/lock-ready
+            i=0
+            while [ ! -e /tmp/pg-e2e/lock-release ]; do
+                [ "$i" -lt 20 ] || exit 20
+                sleep 1
+                i=$((i + 1))
+            done
+        fi
         cp /tmp/pg-e2e/fixture/new-worker "$dst" || exit 20
         printf '200' ;;
     "$PODKOP_GUARD_BASE_URL/podkop-guard.init")
@@ -168,15 +177,41 @@ for stage in after_worker after_init after_start; do
         exit 1
     }
     assert_old
+    test ! -e /tmp/podkop-guard.lifecycle.lock
     ubus call service list '{"name":"podkop-guard"}' | grep -q '"instance1"'
     echo "PASS_VM_ROLLBACK_$stage"
 done
 
-sh /mnt/pg-bundle/install.sh >/tmp/pg-e2e/install.log 2>&1 || {
-    cat /tmp/pg-e2e/install.log >&2
-    exit 1
-}
+# Hold a real installer before staging, not merely a pre-created lock.
+# Both competitors must refuse while the old procd worker stays active.
+test ! -e /tmp/podkop-guard.lifecycle.lock
+PG_LOCK_TEST_PAUSE=1 \
+    sh /mnt/pg-bundle/install.sh >/tmp/pg-e2e/held-install.log 2>&1 &
+maintenance_pid=$!
+i=0
+while [ ! -e /tmp/pg-e2e/lock-ready ]; do
+    kill -0 "$maintenance_pid" 2>/dev/null || exit 1
+    [ "$i" -lt 10 ] || exit 1
+    sleep 1
+    i=$((i + 1))
+done
+test -d /tmp/podkop-guard.lifecycle.lock
+if sh /mnt/pg-bundle/install.sh >/tmp/pg-e2e/busy.log 2>&1; then
+    echo 'FAIL second installer accepted' >&2; exit 1
+fi
+grep -Fq 'Guard maintenance lock unavailable' /tmp/pg-e2e/busy.log
+if KEEP_LKG=0 sh /mnt/pg-bundle/uninstall.sh >/tmp/pg-e2e/busy.log 2>&1; then
+    echo 'FAIL uninstaller accepted during installation' >&2; exit 1
+fi
+grep -Fq 'Guard maintenance lock unavailable' /tmp/pg-e2e/busy.log
+test -d /tmp/podkop-guard.lifecycle.lock
+assert_old
+: > /tmp/pg-e2e/lock-release
+wait "$maintenance_pid" || { cat /tmp/pg-e2e/held-install.log; exit 1; }
+grep -Fq 'Guard files and service state committed successfully' /tmp/pg-e2e/held-install.log
+test ! -e /tmp/podkop-guard.lifecycle.lock
 assert_new
+echo PASS_VM_INSTALL_LIFECYCLE_LOCK
 ubus call service list '{"name":"podkop-guard"}' | grep -q '"instance1"'
 if ubus call service list '{"name":"podkop-guard"}' | grep -q '"watchdog"'; then
     echo 'FAIL: watchdog must remain disabled by default' >&2
@@ -307,4 +342,5 @@ assert_instances 1 0
 grep -Fxq boot-restore /tmp/pg-e2e/boot.log
 echo PASS_VM_AUTOMATIC_LKG_DEFAULT_RESTORED
 /etc/init.d/podkop-guard stop
+test ! -e /tmp/podkop-guard.lifecycle.lock
 echo OPENWRT_INSTALLER_E2E_PASS

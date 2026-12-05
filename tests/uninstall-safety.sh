@@ -10,9 +10,10 @@ mkdir -p "$mock"
 sed -e "s|^INIT=.*|INIT=\"$root/init\"|" \
     -e "s|^WORKER=.*|WORKER=\"$root/worker\"|" \
     -e "s|^STATE_DIR=.*|STATE_DIR=\"$root/state\"|" \
-    -e "s|^RC_DIR=.*|RC_DIR=\"$root/rc\"|" "$source" > "$tmp/uninstall"
-# Refuse to execute if any of the four substitutions was not made.
-for pair in "INIT=$root/init" "WORKER=$root/worker" "STATE_DIR=$root/state" "RC_DIR=$root/rc"; do
+    -e "s|^RC_DIR=.*|RC_DIR=\"$root/rc\"|" \
+    -e "s|^LIFECYCLE_LOCK=.*|LIFECYCLE_LOCK=\"$root/tmp/podkop-guard.lifecycle.lock\"|" "$source" > "$tmp/uninstall"
+# Refuse to execute if any isolated path substitution was not made.
+for pair in "INIT=$root/init" "WORKER=$root/worker" "STATE_DIR=$root/state" "RC_DIR=$root/rc" "LIFECYCLE_LOCK=$root/tmp/podkop-guard.lifecycle.lock"; do
     grep -Fxq "${pair%%=*}=\"${pair#*=}\"" "$tmp/uninstall"
 done
 export ROOT="$root" TEST_PID="$$"
@@ -90,9 +91,10 @@ chmod +x "$mock"/* "$tmp/init"
 PATH="$mock:$PATH"
 export PATH MODE
 passed=0
+lifecycle_lock="$root/tmp/podkop-guard.lifecycle.lock"
 setup() {
     rm -rf "$root"
-    mkdir -p "$root/state" "$root/rc"
+    mkdir -p "$root/state" "$root/rc" "$root/tmp"
     cp "$tmp/init" "$root/init"
     chmod +x "$root/init"
     echo worker > "$root/worker"
@@ -102,6 +104,36 @@ setup() {
     ln -s "$root/init" "$root/rc/S98podkop-guard"
     : > "$root/uci.log"
 }
+assert_unlocked() {
+    [ ! -e "$lifecycle_lock" ] && [ ! -L "$lifecycle_lock" ] || exit 1
+}
+for shape in directory file symlink; do
+    MODE=ok
+    setup
+    case "$shape" in
+        directory) mkdir "$lifecycle_lock" ;;
+        file) echo retained > "$lifecycle_lock" ;;
+        symlink) ln -s "$root/nonexistent" "$lifecycle_lock" ;;
+    esac
+    if KEEP_LKG=0 sh "$tmp/uninstall" > "$tmp/out" 2>&1; then
+        echo 'FAIL concurrent uninstall accepted'; exit 1
+    fi
+    grep -Fq 'Guard maintenance lock unavailable' "$tmp/out"
+    [ -x "$root/init" ]
+    [ "$(cat "$root/worker")" = worker ]
+    [ "$(cat "$root/state/lkg-subnets.lst")" = lkg ]
+    [ -e "$root/ref" ]
+    [ -e "$root/running" ]
+    [ -L "$root/rc/S98podkop-guard" ]
+    [ ! -s "$root/uci.log" ]
+    case "$shape" in
+        directory) [ -d "$lifecycle_lock" ] && [ ! -L "$lifecycle_lock" ] || exit 1 ;;
+        file) [ "$(cat "$lifecycle_lock")" = retained ] ;;
+        symlink) [ -L "$lifecycle_lock" ] && [ "$(readlink "$lifecycle_lock")" = "$root/nonexistent" ] || exit 1 ;;
+    esac
+    passed=$((passed + 1))
+    echo "PASS uninstall_lifecycle_$shape"
+done
 for MODE in rpc_fail bad_reply bad_pid stop_fail verify_rpc_fail registration_stays pid_stays disable_fail link_stays pending read_fail get_fail del_fail commit_fail ref_stays; do
     setup
     if KEEP_LKG=0 sh "$tmp/uninstall" > "$tmp/out" 2>&1; then
@@ -110,6 +142,7 @@ for MODE in rpc_fail bad_reply bad_pid stop_fail verify_rpc_fail registration_st
     [ -x "$root/init" ] && [ "$(cat "$root/worker")" = worker ] &&
         [ "$(cat "$root/state/lkg-subnets.lst")" = lkg ] || exit 1
     grep -iq 'files retained' "$tmp/out"
+    assert_unlocked
     case "$MODE" in
         registration_stays|pid_stays) grep -Fq 'Guard is still registered or running' "$tmp/out" ;;
     esac
@@ -124,6 +157,7 @@ for keep in 0 1; do
     MODE=ok
     setup
     KEEP_LKG=$keep sh "$tmp/uninstall"
+    assert_unlocked
     [ ! -e "$root/init" ] && [ ! -e "$root/worker" ] &&
         [ ! -e "$root/running" ] && [ ! -e "$root/ref" ] &&
         [ ! -L "$root/rc/S98podkop-guard" ] || exit 1
@@ -140,6 +174,7 @@ for MODE in ok no_option; do
     setup
     rm -f "$root/ref"
     KEEP_LKG=0 sh "$tmp/uninstall"
+    assert_unlocked
     [ ! -s "$root/uci.log" ] && [ ! -e "$root/state" ] && [ ! -e "$root/init" ] || exit 1
     passed=$((passed + 1))
     echo "PASS uninstall_no_reference_$MODE"

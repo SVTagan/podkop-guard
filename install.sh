@@ -15,6 +15,7 @@ INIT_DST="${TEST_ROOT}/etc/init.d/podkop-guard"
 PODKOP_INIT="${TEST_ROOT}/etc/init.d/podkop"
 OPENWRT_RELEASE="${TEST_ROOT}/etc/openwrt_release"
 STATE_DIR="${TEST_ROOT}/etc/podkop-guard"
+LIFECYCLE_LOCK="${TEST_ROOT%/}/tmp/podkop-guard.lifecycle.lock"
 PKG_MANAGER=""
 PREFLIGHT_ONLY="${PODKOP_GUARD_PREFLIGHT_ONLY:-0}"
 SKIP_LUCI="${PODKOP_GUARD_SKIP_LUCI:-0}"
@@ -58,6 +59,19 @@ else
     [ "$(id -u)" = 0 ] || fail "Run this installer as root."
 fi
 [ -r "$OPENWRT_RELEASE" ] || fail "This installer is intended for OpenWrt."
+
+# Serialize only cooperating Guard maintenance scripts. Never reclaim a
+# lock automatically: an interrupted operation may have left partial state.
+release_lifecycle_lock() {
+    rmdir "$LIFECYCLE_LOCK" || warn "Could not release Guard maintenance lock: $LIFECYCLE_LOCK"
+}
+(umask 077; mkdir "$LIFECYCLE_LOCK") 2>/dev/null ||
+    fail "Guard maintenance lock unavailable: $LIFECYCLE_LOCK. Check for active or interrupted maintenance; files retained."
+trap 'release_lifecycle_lock' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
 command -v uci >/dev/null 2>&1 || fail "uci is required."
 if command -v apk >/dev/null 2>&1; then
     PKG_MANAGER=apk
@@ -287,6 +301,7 @@ on_exit() {
         rollback_update || true
     fi
     cleanup
+    release_lifecycle_lock
     exit "$code"
 }
 trap 'exit 130' INT

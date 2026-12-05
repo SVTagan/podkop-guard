@@ -11,12 +11,17 @@ worker=/mnt/pg-bundle/podkop-guard
 test -r "$worker"
 tmp=$(mktemp -d /tmp/pg-upstream.XXXXXX)
 monitor_pid=
+maintenance_pid=
 cleanup() {
     rc=$?
     trap - EXIT INT TERM
     if [ -n "$monitor_pid" ]; then
         kill -TERM "$monitor_pid" 2>/dev/null || :
         wait "$monitor_pid" 2>/dev/null || :
+    fi
+    if [ -n "$maintenance_pid" ]; then
+        : > "$tmp/lock-release"
+        wait "$maintenance_pid" 2>/dev/null || :
     fi
     nft delete table inet pg_lab_peer_fault 2>/dev/null || :
     if [ "$rc" -ne 0 ]; then
@@ -450,7 +455,64 @@ test -x /etc/init.d/podkop-guard
 test -d "/proc/$guard_pid"
 test "$(cat /etc/podkop-guard/lkg-subnets.lst)" = unchanged-lkg
 uci revert podkop.main.pg_lab_pending
-KEEP_LKG=1 sh /mnt/pg-bundle/uninstall.sh
+test ! -e /tmp/podkop-guard.lifecycle.lock
+
+# Hold the actual uninstaller before its first real UCI query.
+mkdir "$tmp/lock-bin"
+cat > "$tmp/lock-bin/uci" <<'PG_LOCK_UCI'
+#!/bin/sh
+if [ "$*" = 'changes podkop' ] && [ -n "${PG_LOCK_PAUSE_DIR:-}" ] &&
+    [ ! -e "$PG_LOCK_PAUSE_DIR/lock-ready" ]; then
+    : > "$PG_LOCK_PAUSE_DIR/lock-ready"
+    i=0
+    while [ ! -e "$PG_LOCK_PAUSE_DIR/lock-release" ]; do
+        [ "$i" -lt 20 ] || exit 20
+        sleep 1
+        i=$((i + 1))
+    done
+fi
+exec "$PG_REAL_UCI" "$@"
+PG_LOCK_UCI
+cat > "$tmp/lock-bin/curl" <<'PG_LOCK_CURL'
+#!/bin/sh
+# A broken lock must never let this fixture contact a real download source.
+exit 20
+PG_LOCK_CURL
+chmod 0755 "$tmp/lock-bin/"*
+export PG_REAL_UCI="$(command -v uci)"
+PG_LOCK_PAUSE_DIR="$tmp" PATH="$tmp/lock-bin:$PATH" KEEP_LKG=1 \
+    sh /mnt/pg-bundle/uninstall.sh > "$tmp/held-uninstall" 2>&1 &
+maintenance_pid=$!
+i=0
+while [ ! -e "$tmp/lock-ready" ]; do
+    kill -0 "$maintenance_pid" 2>/dev/null || exit 1
+    [ "$i" -lt 10 ] || exit 1
+    sleep 1
+    i=$((i + 1))
+done
+test -d /tmp/podkop-guard.lifecycle.lock
+if KEEP_LKG=0 sh /mnt/pg-bundle/uninstall.sh > "$tmp/busy" 2>&1; then
+    echo 'FAIL second uninstaller accepted' >&2; exit 1
+fi
+grep -Fq 'Guard maintenance lock unavailable' "$tmp/busy"
+if PATH="$tmp/lock-bin:$PATH" PODKOP_GUARD_SKIP_LUCI=1 \
+    PODKOP_GUARD_BASE_URL=https://raw.githubusercontent.com/SVTagan/podkop-guard/3600cd9db7c94c173e7287886691b0bd4ff02c40 \
+    sh /mnt/pg-bundle/install.sh > "$tmp/busy" 2>&1; then
+    echo 'FAIL installer accepted during uninstall' >&2; exit 1
+fi
+grep -Fq 'Guard maintenance lock unavailable' "$tmp/busy"
+test -d /tmp/podkop-guard.lifecycle.lock
+test -x /usr/bin/podkop-guard
+test -x /etc/init.d/podkop-guard
+/etc/init.d/podkop-guard running watchdog
+test -d "/proc/$guard_pid"
+test "$(cat /etc/podkop-guard/lkg-subnets.lst)" = unchanged-lkg
+: > "$tmp/lock-release"
+wait "$maintenance_pid" || { cat "$tmp/held-uninstall"; exit 1; }
+maintenance_pid=
+cat "$tmp/held-uninstall"
+test ! -e /tmp/podkop-guard.lifecycle.lock
+echo PASS_VM_UNINSTALL_LIFECYCLE_LOCK
 test ! -e /usr/bin/podkop-guard
 test ! -e /etc/init.d/podkop-guard
 test ! -d "/proc/$guard_pid"
@@ -466,6 +528,7 @@ test ! -e /etc/podkop-guard
 test "$(uci -q get podkop.main.local_subnet_lists)" = /tmp/pg-unrelated.lst
 nft list tables > "$tmp/tables"
 ! grep -Fxq 'table inet PodkopTable' "$tmp/tables" || exit 1
+test ! -e /tmp/podkop-guard.lifecycle.lock
 echo PASS_VM_PODKOP_UNINSTALL_REMOVE_LKG
 phase=complete
 trap - EXIT INT TERM
