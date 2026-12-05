@@ -251,6 +251,11 @@ sha256sum /etc/config/podkop_guard > /tmp/pg-e2e/flags.sha
 /etc/init.d/podkop-guard disable
 cp /tmp/pg-e2e/fixture/old-worker /usr/bin/podkop-guard
 cp /tmp/pg-e2e/fixture/old-init /etc/init.d/podkop-guard
+# Restore executable modes as well as file contents. A non-executable
+# init must not make the negative enabled/running assertions pass.
+chmod 0755 /usr/bin/podkop-guard /etc/init.d/podkop-guard
+test -x /usr/bin/podkop-guard
+test -x /etc/init.d/podkop-guard
 grep -q PG_E2E_OLD_WORKER /usr/bin/podkop-guard
 grep -q PG_E2E_OLD_INIT /etc/init.d/podkop-guard
 ! /etc/init.d/podkop-guard enabled || exit 1
