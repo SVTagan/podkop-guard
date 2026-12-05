@@ -36,7 +36,7 @@ uci set podkop.settings.dont_touch_dhcp=0
 uci set podkop.main.proxy_config_type=outbound
 uci set 'podkop.main.outbound_json={"type":"socks","server":"10.0.2.2","server_port":19080,"version":"5"}'
 uci set podkop.main.user_domain_list_type=dynamic
-uci add_list podkop.main.user_domains=pg-fixture.invalid
+uci add_list podkop.main.user_domains=pg-fixture.example.com
 uci commit podkop
 config=$(uci -q get podkop.settings.config_path)
 [ "$config" = /etc/sing-box/config.json ] || exit 1
@@ -79,20 +79,30 @@ sha256sum "$config" > "$tmp/config.sha"
 echo PASS_VM_PODKOP_GENERATED_CONFIG
 
 phase=fakeip
+# Stock OpenWrt dnsmasq treats .invalid and .test as local-only zones.
+# Use an RFC 6761 documentation name without changing DNS protections.
+query_fakeip() {
+    local server="$1" domain="$2" rc=0 answer
+    dig +time=2 +tries=1 +noall +comments +answer @"$server" "$domain" A > "$tmp/dns" || rc=$?
+    printf 'VM_PODKOP_DNS server=%s domain=%s rc=%s\n' "$server" "$domain" "$rc" >&2
+    cat "$tmp/dns" >&2
+    [ "$rc" -eq 0 ] || return 1
+    answer=$(awk '$4=="A" && $5 ~ /^198\.(18|19)\.[0-9]+\.[0-9]+$/ { print $5 }' "$tmp/dns")
+    [ -n "$answer" ] && [ "$(printf '%s\n' "$answer" | wc -l)" -eq 1 ] || return 1
+    printf '%s\n' "$answer"
+}
 for server in 127.0.0.42 127.0.0.1; do
-    dig +time=2 +tries=1 +short @"$server" fakeip.podkop.fyi A > "$tmp/dns"
-    grep -Eq '^198\.(18|19)\.[0-9]{1,3}\.[0-9]{1,3}$' "$tmp/dns"
+    query_fakeip "$server" fakeip.podkop.fyi >/dev/null
 done
-dig +time=2 +tries=1 +short @127.0.0.1 pg-fixture.invalid A > "$tmp/dns"
-fake=$(grep -E '^198\.(18|19)\.[0-9]{1,3}\.[0-9]{1,3}$' "$tmp/dns")
-test "$(printf '%s\n' "$fake" | wc -l)" -eq 1
+query_fakeip 127.0.0.42 pg-fixture.example.com >/dev/null
+fake=$(query_fakeip 127.0.0.1 pg-fixture.example.com)
 echo PASS_VM_PODKOP_NATIVE_FAKEIP
 phase=local_data_plane
 # Use actual FakeIP obtained through dnsmasq; avoid the runner's inherited
 # proxy env and keep the request inside the fixed lab target.
 body=$(curl --noproxy '*' --connect-timeout 4 --max-time 10 -fsS \
-    --resolve "pg-fixture.invalid:18080:$fake" \
-    http://pg-fixture.invalid:18080/pg-probe)
+    --resolve "pg-fixture.example.com:18080:$fake" \
+    http://pg-fixture.example.com:18080/pg-probe)
 [ "$body" = PG_PODKOP_LAB_PEER_OK ]
 echo PASS_VM_PODKOP_LOCAL_PROXY_PATH
 

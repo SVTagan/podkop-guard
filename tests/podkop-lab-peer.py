@@ -27,7 +27,7 @@ class Peer(socketserver.BaseRequestHandler):
                 return
             name = read_exact(sock, read_exact(sock, 1)[0])
             port = int.from_bytes(read_exact(sock, 2), "big")
-            if (name, port) != (b"pg-fixture.invalid", 18080):
+            if (name, port) != (b"pg-fixture.example.com", 18080):
                 sock.sendall(b"\x05\x02\x00\x01\x00\x00\x00\x00\x00\x00")
                 return
             sock.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
