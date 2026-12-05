@@ -122,6 +122,14 @@ case "$DEADLINE_FIXTURE" in
         wait ;;
     invalid) exit 19 ;;
     empty) : ;;
+    oversized)
+        # Attempt 1 MiB, then measure the actual result file via an
+        # independent open description. Do not rely on returned text alone.
+        IFS= read -r stat < /proc/self/stat || exit 19
+        self=${stat%% *}
+        dd if=/dev/zero bs=1024 count=1024 2>/dev/null || :
+        wc -c < "/proc/$self/fd/1" > "$DEADLINE_CHILD_PID_FILE.size"
+        exit 19 ;;
     gate|gate_monitor)
         IFS= read -r stat < /proc/self/stat || exit 19
         self=${stat%% *}
@@ -235,6 +243,20 @@ verify invalid_exit 'WATCHDOG state=UNKNOWN reason=probe_invalid_exit' 2 invalid
 verify empty_output 'WATCHDOG state=UNKNOWN reason=probe_empty_output' 2 empty
 verify fd_isolation 'WATCHDOG state=HEALTHY_SAMPLED pid=123 dns=fakeip nft=present' 0 fd_isolation
 printf 'TIMING quick_probes=5 elapsed_s=%s fifo=%s\n' "$(( $(date +%s) - quick_start ))" "$DEADLINE_EXPECT_FIFO"
+verify oversized_output 'WATCHDOG state=UNKNOWN reason=probe_oversize_output' 2 oversized
+read -r bytes < "$DEADLINE_CHILD_PID_FILE.size"
+[ "$bytes" -eq 4096 ] || { echo "FAIL file cap: $bytes" >&2; exit 1; }
+[ ! -e /tmp/podkop-guard-probe.lock/active ] &&
+    [ ! -e /tmp/podkop-guard-probe.lock/active.abandoned ] &&
+    flock -n /tmp/podkop-guard-probe.lock/lease true || exit 1
+echo PASS output_file_cap
+passed=$((passed + 1))
+rc=0
+out=$(ulimit -f 4; DEADLINE_FIXTURE=healthy sh "$worker" watchdog-check-bounded 3) || rc=$?
+[ "$rc" -eq 2 ] && [ "$out" = 'WATCHDOG state=UNKNOWN reason=probe_output_limit_unavailable' ] || {
+    echo "FAIL lower inherited limit: rc=$rc out=$out" >&2; exit 1;
+}
+passed=$((passed + 1)); echo PASS output_limit_not_raised
 deadline_start=$(date +%s)
 verify hard_deadline 'WATCHDOG state=UNKNOWN reason=probe_hard_deadline' 2 hung
 deadline_elapsed=$(( $(date +%s) - deadline_start ))

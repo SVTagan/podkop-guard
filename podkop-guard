@@ -1872,13 +1872,33 @@ PG_TIMED_READ
         ) &
         guard_pid=$!
         printf "%s\n" "$guard_pid" > "$dir/guard" || finish_group expired
+        # Cap regular-file writes before the probe runs, not after filling
+        # tmpfs. POSIX ulimit -f uses 512-byte blocks; keep space above
+        # the 2048-byte accepted result so oversize is distinguishable.
+        # Never increase an inherited, more restrictive file limit.
+        run_probe() (
+            file_limit=$(ulimit -f 2>/dev/null) || file_limit=unknown
+            case "$file_limit" in
+                unlimited) ;;
+                ""|*[!0-9]*) file_limit=0 ;;
+                *) ;;
+            esac
+            if { [ "$file_limit" = unlimited ] ||
+                 [ "$file_limit" -ge 8 ] 2>/dev/null; } &&
+                ulimit -f 8 2>/dev/null && ulimit -c 0 2>/dev/null; then
+                if [ "$mode" = fifo ]; then exec 8>&- 9>&-; fi
+                exec sh "$script" watchdog-check-internal
+            fi
+            printf "WATCHDOG state=UNKNOWN reason=probe_output_limit_unavailable\n"
+            exit 2
+        )
         (
             if [ "$mode" = fifo ]; then
-                sh "$script" watchdog-check-internal > "$dir/result" 2>&1 8>&- 9>&-
+                run_probe > "$dir/result" 2>&1
                 printf "%s\n" "$?" > "$dir/rc.tmp" && mv "$dir/rc.tmp" "$dir/rc"
                 printf "done\n" >&9
             else
-                sh "$script" watchdog-check-internal > "$dir/result" 2>&1
+                run_probe > "$dir/result" 2>&1
                 printf "%s\n" "$?" > "$dir/rc.tmp" && mv "$dir/rc.tmp" "$dir/rc"
             fi
         ) &
@@ -1941,15 +1961,19 @@ PG_TIMED_READ
     if [ -f "$WATCH_BOUND_DIR/expired" ]; then
         printf 'WATCHDOG state=UNKNOWN reason=probe_hard_deadline\n'; exit 2
     fi
+    # A writer killed by RLIMIT_FSIZE may have a nonstandard exit code.
+    # Prefer the size diagnosis without exposing the captured bytes.
+    if [ -f "$WATCH_BOUND_DIR/result" ]; then
+        [ "$(wc -c < "$WATCH_BOUND_DIR/result")" -le 2048 ] || {
+            printf 'WATCHDOG state=UNKNOWN reason=probe_oversize_output\n'; exit 2
+        }
+    fi
     read -r rc < "$WATCH_BOUND_DIR/rc" || rc=invalid
     case "$rc" in 0|1|2) ;; *)
         printf 'WATCHDOG state=UNKNOWN reason=probe_invalid_exit\n'; exit 2 ;;
     esac
     [ -s "$WATCH_BOUND_DIR/result" ] || {
         printf 'WATCHDOG state=UNKNOWN reason=probe_empty_output\n'; exit 2
-    }
-    [ "$(wc -c < "$WATCH_BOUND_DIR/result")" -le 2048 ] || {
-        printf 'WATCHDOG state=UNKNOWN reason=probe_oversize_output\n'; exit 2
     }
     cat "$WATCH_BOUND_DIR/result"
     exit "$rc"
@@ -1959,7 +1983,7 @@ watchdog_monitor() {
     local cycles interval threshold grace sample_output sample_rc
     local sample_no state payload pid rest now armed_identity last_identity hold_until
     local missing_active streak streak_kind phase confirmations startup_deadline
-    local stopped late_probe sample_elapsed max_sample display_cycles changes_only last_phase last_state
+    local stopped late_probe sample_elapsed max_sample display_cycles changes_only last_phase last_state last_reason log_pid
     local control_identity control_attempts control_probe sample_reason
     local birth bus identity last_bus command_id config_id maintenance_max maintenance_since
 
@@ -2006,6 +2030,7 @@ watchdog_monitor() {
     stopped=0
     last_phase=""
     last_state=""
+    last_reason=""
     control_identity=""
     control_attempts=0
     display_cycles=$cycles
@@ -2018,12 +2043,14 @@ watchdog_monitor() {
     while { [ "$cycles" -eq 0 ] || [ "$sample_no" -le "$cycles" ]; } &&
           [ "$stopped" -eq 0 ]; do
         if ! watch_monitor_now; then
-            if [ "$changes_only" = "0" ] || [ "$last_phase" != UNKNOWN ]; then
+            if [ "$changes_only" = "0" ] || [ "$last_phase" != UNKNOWN ] ||
+                [ "$last_reason" != uptime_unavailable ]; then
                 printf 'MONITOR sample=%s/%s state=UNKNOWN phase=UNKNOWN reason=uptime_unavailable\n' \
                     "$sample_no" "$display_cycles"
             fi
             last_phase=UNKNOWN
             last_state=UNKNOWN
+            last_reason=uptime_unavailable
             maintenance_since=""
             armed_identity=""
             control_identity=""
@@ -2103,7 +2130,7 @@ watchdog_monitor() {
                 rest=${sample_output#* reason=}
                 sample_reason=${rest%% *}
                 case "$sample_reason" in
-                    conntrack_pressure|conntrack_unverified|loopback_unresponsive|procd_unavailable|procd_invalid_reply|procd_stopped|procd_unregistered|procd_registration_changed|unsupported_dns_config|dns_config_path_unavailable|dns_config_path_mismatch|dns_config_file_unavailable|dns_config_identity_unavailable|dns_config_changed|nft_table_absent|nft_table_unavailable|nft_structure_partial|nft_structure_unsupported|nft_rules_incomplete|procd_returned|procd_pid_changed|runtime_identity_unavailable|runtime_identity_changed|ubusd_identity_unavailable|ubusd_changed|list_update|podkop_lifecycle|probe_hard_deadline|probe_late|probe_invalid_exit|probe_empty_output|probe_oversize_output|probe_pid_invalid|probe_isolation_unavailable|probe_isolation_unverified|probe_start_unverified|probe_context_unverified|probe_tmp_unavailable|probe_uncontained|probe_blocked|probe_barrier_unavailable) ;;
+                    conntrack_pressure|conntrack_unverified|loopback_unresponsive|procd_unavailable|procd_invalid_reply|procd_stopped|procd_unregistered|procd_registration_changed|unsupported_dns_config|dns_config_path_unavailable|dns_config_path_mismatch|dns_config_file_unavailable|dns_config_identity_unavailable|dns_config_changed|nft_table_absent|nft_table_unavailable|nft_structure_partial|nft_structure_unsupported|nft_rules_incomplete|procd_returned|procd_pid_changed|runtime_identity_unavailable|runtime_identity_changed|ubusd_identity_unavailable|ubusd_changed|list_update|podkop_lifecycle|probe_hard_deadline|probe_late|probe_invalid_exit|probe_empty_output|probe_oversize_output|probe_pid_invalid|probe_isolation_unavailable|probe_isolation_unverified|probe_start_unverified|probe_context_unverified|probe_tmp_unavailable|probe_uncontained|probe_blocked|probe_barrier_unavailable|probe_output_limit_unavailable|podkop_stopped|missing_tool:ubus|missing_tool:nft|missing_tool:jq|missing_tool:nslookup|missing_tool:uci|missing_tool:awk|missing_tool:grep|missing_tool:tr|missing_tool:hexdump|missing_tool:readlink|missing_tool:sha256sum) ;;
                     *) sample_reason="" ;;
                 esac ;;
         esac
@@ -2117,6 +2144,14 @@ watchdog_monitor() {
             # A delayed probe can be CPU starvation, not a sing-box hang.
             state=UNKNOWN
             pid=none
+        fi
+
+        # The diagnostic payload is not a trusted log record. Never
+        # print an arbitrary pid token, even on an UNKNOWN sample.
+        log_pid=none
+        if watch_monitor_number "$pid" && [ "${#pid}" -le 10 ] &&
+            [ "$pid" -gt 1 ] && [ "$pid" -le 2147483647 ]; then
+            log_pid=$pid
         fi
 
         # A prolonged observed maintenance window is uncertainty, not
@@ -2242,7 +2277,7 @@ watchdog_monitor() {
                         if [ "$streak" -eq "$threshold" ]; then
                             confirmations=$((confirmations + 1))
                             printf 'MONITOR_EVENT confirmed=%s state=%s pid=%s samples=%s action=none\n' \
-                                "$confirmations" "$state" "$pid" "$streak"
+                                "$confirmations" "$state" "$log_pid" "$streak"
                         fi
                     else
                         phase=SUSPECT
@@ -2250,13 +2285,15 @@ watchdog_monitor() {
                 fi
                 ;;
         esac
-        if [ "$changes_only" = "0" ] || [ "$phase" != "$last_phase" ] || [ "$state" != "$last_state" ]; then
+        if [ "$changes_only" = "0" ] || [ "$phase" != "$last_phase" ] ||
+            [ "$state" != "$last_state" ] || [ "$sample_reason" != "$last_reason" ]; then
             printf 'MONITOR sample=%s/%s state=%s phase=%s pid=%s streak=%s%s\n' \
-                "$sample_no" "$display_cycles" "$state" "$phase" "$pid" "$streak" \
-                "$( [ -n "$sample_reason" ] && printf ' reason=%s' "$sample_reason" )"
+                "$sample_no" "$display_cycles" "$state" "$phase" "$log_pid" "$streak" \
+                "${sample_reason:+ reason=$sample_reason}"
         fi
         last_phase=$phase
         last_state=$state
+        last_reason=$sample_reason
         if { [ "$cycles" -eq 0 ] || [ "$sample_no" -lt "$cycles" ]; } && [ "$interval" -gt 0 ]; then
             sleep "$interval"
         fi

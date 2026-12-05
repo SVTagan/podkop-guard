@@ -77,6 +77,7 @@ run_case() {
       PODKOP_GUARD_WATCH_CHECK_SCRIPT="$tmp/mock-check" \
       PODKOP_GUARD_WATCH_UPTIME_FILE="$tmp/uptime" \
       PODKOP_GUARD_WATCH_GRACE=0 \
+      PODKOP_GUARD_WATCH_CHANGES_ONLY="${MONITOR_TEST_CHANGES_ONLY:-0}" \
       PODKOP_GUARD_WATCH_MAINTENANCE_MAX="${MONITOR_TEST_MAINTENANCE_MAX:-900}" \
       sh "$script" watchdog-monitor "$#" 0 2>&1)
     rc=$?
@@ -222,6 +223,24 @@ unset MONITOR_TEST_CONTROL_MODE
 run_case config_transition_reason 'reason=dns_config_changed' 0 "$H" 'TRANSITION|101|0||dns_config_changed' "$T"
 run_case nft_reason_preserved 'reason=nft_rules_incomplete' 0 "$H" 'UNKNOWN|101|2||nft_rules_incomplete' "$T"
 run_case config_path_reason_preserved 'reason=dns_config_path_mismatch' 0 "$H" 'UNKNOWN|101|2||dns_config_path_mismatch' "$T"
+# Change-only output includes sanitized reason changes, not repeated
+# samples or arbitrary strings from the diagnostic result.
+printf '100.00\n' > "$tmp/uptime"
+MONITOR_TEST_CHANGES_ONLY=1 run_case reason_change_only \
+    'sample=3/8 state=UNKNOWN phase=UNKNOWN pid=101 streak=0 reason=procd_unavailable' 0 \
+    'UNKNOWN|101|2||nft_table_absent' 'UNKNOWN|101|2||nft_table_absent' \
+    'UNKNOWN|101|2||procd_unavailable' 'UNKNOWN|101|2||procd_unavailable' \
+    'UNKNOWN|PRIVATE_PID|2||PRIVATE_REASON' 'UNKNOWN|PRIVATE_PID|2||PRIVATE_REASON' \
+    'UNKNOWN|none|2||missing_tool:jq' 'UNKNOWN|none|2||missing_tool:jq'
+[ "$(printf '%s\n' "$output" | grep -c '^MONITOR sample=')" -eq 4 ] &&
+    printf '%s\n' "$output" | grep -Fxq 'MONITOR sample=5/8 state=UNKNOWN phase=UNKNOWN pid=none streak=0' &&
+    printf '%s\n' "$output" | grep -Fxq 'MONITOR sample=7/8 state=UNKNOWN phase=UNKNOWN pid=none streak=0 reason=missing_tool:jq' &&
+    ! printf '%s\n' "$output" | grep -Eq 'PRIVATE_PID|PRIVATE_REASON' || exit 1
+MONITOR_TEST_CHANGES_ONLY=1 run_case reason_change_uptime \
+    'sample=2/3 state=UNKNOWN phase=UNKNOWN reason=uptime_unavailable' 0 \
+    'UNKNOWN|none|2|invalid|nft_table_absent' "$U" "$U"
+[ "$(printf '%s\n' "$output" | grep -c '^MONITOR sample=')" -eq 2 ] || exit 1
+printf '100.00\n' > "$tmp/uptime"
 # Advance the private monotonic clock by one second per sample.
 printf '100.00\n' > "$tmp/uptime"
 MONITOR_TEST_MAINTENANCE_MAX=2 run_case maintenance_prolonged \

@@ -100,6 +100,10 @@ run_runtime_phase() {
         grep -Fxq "PASS $marker" /tmp/pg-b4-deadline
     done
     echo PASS_VM_B6_PUBLIC_PROBE_CONTAINMENT
+    for marker in oversized_output output_file_cap output_limit_not_raised; do
+        grep -Fxq "PASS $marker" /tmp/pg-b4-deadline
+    done
+    echo PASS_VM_B6_OUTPUT_FILE_CAP
     echo PASS_VM_B5_CONTAINMENT_EDGE_CASES
     echo PASS_VM_B4_ISOLATED_DEADLINE
     grep -Fq 'deadline_breaks_streak' /tmp/pg-b3-monitor-tests
@@ -356,6 +360,10 @@ grep -Fq 'observer-only scenarios' /tmp/pg-b3-watch-tests
 run_watch_suite watchdog-monitor.sh /tmp/pg-b3-monitor-tests
 grep -Fq 'deterministic monitor scenarios' /tmp/pg-b3-monitor-tests
 echo PASS_VM_B3_LOCAL_NEGATIVE_FIXTURES
+for marker in reason_change_only reason_change_uptime; do
+    grep -Fxq "PASS $marker" /tmp/pg-b3-monitor-tests
+done
+echo PASS_VM_B6_REASON_CHANGE_LOG
 for marker in premaintenance_list_healthy premaintenance_reload_healthy maintenance_started_healthy maintenance_started_timeout procd_lost_during_healthy procd_lost_during_timeout pid_changed_during_healthy pid_changed_during_timeout process_stopped_during_dns; do
     grep -Fxq "PASS $marker" /tmp/pg-b3-watch-tests
 done
