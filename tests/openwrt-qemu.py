@@ -10,10 +10,11 @@ import time
 import pexpect
 
 if (len(sys.argv) not in (3, 4) or sys.argv[2] not in ("24.10.5", "25.12.6")
-        or (len(sys.argv) == 4 and sys.argv[3] != "resources")):
-    raise SystemExit("usage: openwrt-qemu.py IMAGE {24.10.5|25.12.6} [resources]")
+        or (len(sys.argv) == 4 and sys.argv[3] not in ("resources", "podkop-install"))):
+    raise SystemExit("usage: openwrt-qemu.py IMAGE {24.10.5|25.12.6} [resources|podkop-install]")
 image, release = sys.argv[1:3]
-resource_only = len(sys.argv) == 4
+mode = sys.argv[3] if len(sys.argv) == 4 else "functional"
+resource_only = mode == "resources"
 pkg = {"24.10.5": "opkg", "25.12.6": "apk"}[release]
 vm_env = f"PG_DISPOSABLE_VM=1 PG_VM_RELEASE={release}"
 child = pexpect.spawn(
@@ -124,6 +125,11 @@ start_service() {
     # The host machine and user's AX6000 have no connection to these files.
     run("mkdir -p /mnt/pg-bundle")
     run("mount -t ext4 -o ro /dev/vdb /mnt/pg-bundle")
+    if mode == "podkop-install":
+        run(f"{vm_env} sh /mnt/pg-bundle/openwrt-podkop-install.sh dependencies", timeout=240)
+        run(f"{vm_env} sh /mnt/pg-bundle/openwrt-podkop-install.sh package", timeout=180)
+        print("QEMU_PODKOP_INSTALL_PASS", flush=True)
+        sys.exit(0)
     if resource_only:
         run(f"{vm_env} sh /mnt/pg-bundle/openwrt-resource-setup.sh", timeout=180)
         run(f"{vm_env} PG_VM_RESOURCE_ONLY=1 sh /mnt/pg-bundle/openwrt-real-fakeip-e2e.sh", timeout=240)

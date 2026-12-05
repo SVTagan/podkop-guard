@@ -1,0 +1,90 @@
+name: Upstream Podkop package feasibility (24.10 and 25.12)
+
+on:
+  push:
+    branches:
+      - feature/watchdog-observe-only
+    paths:
+      - tests/openwrt-podkop-install.sh
+      - tests/openwrt-qemu.py
+      - tests/openwrt-vm-common.sh
+      - .github/workflows/openwrt-podkop.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  openwrt:
+    name: Podkop 0.7.24 OpenWrt ${{ matrix.release }} (${{ matrix.pkg }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - release: '24.10.5'
+            pkg: opkg
+            sha256: '5b854a7a2909a0b21887ba9be773b0964eb28fef81d6b8399d32a0f270a5d8ff'
+          - release: '25.12.6'
+            pkg: apk
+            sha256: 'f8538784d0288b4133a99ac2a68443e4922ffde6343e80df56a5882364b9d499'
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install isolated QEMU test dependencies
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y qemu-system-x86 python3-pexpect e2fsprogs
+      - name: Download official OpenWrt ${{ matrix.release }} (x86_64 BIOS ext4)
+        env:
+          VM_RELEASE: ${{ matrix.release }}
+          VM_SHA256: ${{ matrix.sha256 }}
+        run: |
+          set -eu
+          curl -fL --retry 3 \
+            "https://downloads.openwrt.org/releases/$VM_RELEASE/targets/x86/64/openwrt-$VM_RELEASE-x86-64-generic-ext4-combined.img.gz" \
+            -o openwrt.img.gz
+          printf '%s  openwrt.img.gz\n' "$VM_SHA256" | sha256sum -c -
+          # OpenWrt 24.10.5 appends fwtool metadata after the gzip stream.
+          # Accept only the known warning on the already SHA256-verified
+          # pinned image; never suppress CRC errors or truncated streams.
+          rc=0
+          LC_ALL=C gzip -dc openwrt.img.gz > openwrt.img 2> gzip.log || rc=$?
+          cat gzip.log >&2
+          if [ "$rc" -ne 0 ]; then
+            if [ "$VM_RELEASE" = 24.10.5 ] &&
+               [ "$rc" -eq 2 ] &&
+               [ "$(sed '/^[[:space:]]*$/d' gzip.log)" = 'gzip: openwrt.img.gz: decompression OK, trailing garbage ignored' ]; then
+              echo 'PASS_KNOWN_OPENWRT_GZIP_METADATA_WARNING'
+            else
+              exit "$rc"
+            fi
+          fi
+          test -s openwrt.img
+      - name: Download and verify official Podkop 0.7.24 package
+        env:
+          VM_PKG: ${{ matrix.pkg }}
+        run: |
+          set -eu
+          case "$VM_PKG" in
+            opkg)
+              asset=podkop-v0.7.24-r1-all.ipk
+              digest=34e8413ccdc3bc843ed6ee943dbe0a646908494a123b4ee342229ab1c79131b2 ;;
+            apk)
+              asset=podkop-0.7.24-r1.apk
+              digest=a444a784a7dc22b2ba17336b773f75b27861daf3fb358fea21b31935a975318e ;;
+            *) exit 1 ;;
+          esac
+          mkdir vm-input
+          curl -fL --retry 3 "https://github.com/itdoginfo/podkop/releases/download/0.7.24/$asset" -o "vm-input/$asset"
+          printf '%s  %s\n' "$digest" "vm-input/$asset" | sha256sum -c -
+          sh -n tests/openwrt-podkop-install.sh
+          python3 -m py_compile tests/openwrt-qemu.py
+          cp tests/openwrt-vm-common.sh tests/openwrt-podkop-install.sh vm-input/
+          truncate -s 16M openwrt-test-bundle.img
+          mkfs.ext4 -F -q -d vm-input openwrt-test-bundle.img
+      - name: Install genuine upstream package in disposable OpenWrt
+        env:
+          VM_RELEASE: ${{ matrix.release }}
+        run: |
+          /usr/bin/python3 tests/openwrt-qemu.py openwrt.img "$VM_RELEASE" podkop-install
