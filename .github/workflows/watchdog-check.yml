@@ -37,6 +37,8 @@ jobs:
           sh -n tests/install-transaction.sh
           sh -n tests/srs-compat.sh
           sh -n install.sh
+          sh -n uninstall.sh
+          sh -n tests/uninstall-safety.sh
           sh -n podkop-guard.init
           if command -v busybox >/dev/null 2>&1; then
             busybox sh -n podkop-guard
@@ -52,4 +54,5 @@ jobs:
           sh tests/watchdog-deadline.sh ./podkop-guard
           sh tests/watchdog-init.sh ./podkop-guard.init
           sh tests/install-transaction.sh ./install.sh
+          sh tests/uninstall-safety.sh ./uninstall.sh
           sh tests/srs-compat.sh ./podkop-guard

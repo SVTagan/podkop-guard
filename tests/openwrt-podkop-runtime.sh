@@ -408,6 +408,65 @@ grep -Fxq 'WATCHDOG state=INACTIVE reason=podkop_stopped nft=absent' "$tmp/check
     [ ! -e /tmp/podkop-guard-probe.lock/active.abandoned ] &&
     [ ! -e /etc/podkop-guard ] || exit 1
 echo PASS_VM_PODKOP_GUARD_INACTIVE
+# B6.4b: actual uninstall with real UCI/procd after all previous runtime
+# checks. Podkop remains stopped; no route or DNS manipulation.
+phase=uninstall
+# A short-lived harmless worker avoids waiting for the real LKG daemon.
+# The actual init and uninstaller are used, not mocked service commands.
+cat > /usr/bin/podkop-guard <<'PG_UNINSTALL_WORKER'
+#!/bin/sh
+[ "$1" = watchdog-observe ] || exit 9
+trap 'exit 0' TERM INT
+while :; do sleep 1; done
+PG_UNINSTALL_WORKER
+cp /mnt/pg-bundle/podkop-guard.init /etc/init.d/podkop-guard
+chmod 0755 /usr/bin/podkop-guard /etc/init.d/podkop-guard
+mkdir -p /etc/podkop-guard
+printf 'unchanged-lkg\n' > /etc/podkop-guard/lkg-subnets.lst
+touch /etc/config/podkop_guard
+uci set podkop_guard.settings=settings
+uci set podkop_guard.settings.lkg_enabled=0
+uci set podkop_guard.settings.watchdog_enabled=1
+uci commit podkop_guard
+uci add_list podkop.main.local_subnet_lists=/etc/podkop-guard/lkg-subnets.lst
+uci add_list podkop.main.local_subnet_lists=/tmp/pg-unrelated.lst
+uci commit podkop
+/etc/init.d/podkop-guard enable
+/etc/init.d/podkop-guard start
+/etc/init.d/podkop-guard running watchdog
+guard_pid=$(ubus -t 5 call service list '{"name":"podkop-guard"}' |
+    jq -er '.["podkop-guard"].instances.watchdog | select(.running==true) | .pid')
+test "$guard_pid" -gt 1
+# Pending UCI edit must abort without stopping the registered instance.
+uci set podkop.main.pg_lab_pending=1
+if KEEP_LKG=0 sh /mnt/pg-bundle/uninstall.sh > "$tmp/uninstall" 2>&1; then
+    echo 'FAIL pending uninstall accepted' >&2
+    exit 1
+fi
+grep -Fq 'Pending Podkop changes exist' "$tmp/uninstall"
+test -x /usr/bin/podkop-guard
+test -x /etc/init.d/podkop-guard
+/etc/init.d/podkop-guard running watchdog
+test -d "/proc/$guard_pid"
+test "$(cat /etc/podkop-guard/lkg-subnets.lst)" = unchanged-lkg
+uci revert podkop.main.pg_lab_pending
+KEEP_LKG=1 sh /mnt/pg-bundle/uninstall.sh
+test ! -e /usr/bin/podkop-guard
+test ! -e /etc/init.d/podkop-guard
+test ! -d "/proc/$guard_pid"
+ubus -t 5 call service list '{"name":"podkop-guard"}' | jq -e 'type=="object" and length==0' >/dev/null
+test "$(cat /etc/podkop-guard/lkg-subnets.lst)" = unchanged-lkg
+test "$(uci -q get podkop.main.local_subnet_lists)" = /tmp/pg-unrelated.lst
+test "$(uci -q get podkop.settings.shutdown_correctly)" = 1
+! pidof sing-box >/dev/null 2>&1 || exit 1
+echo PASS_VM_PODKOP_UNINSTALL_KEEP_LKG
+# Repeat without installed service, now intentionally remove LKG.
+KEEP_LKG=0 sh /mnt/pg-bundle/uninstall.sh
+test ! -e /etc/podkop-guard
+test "$(uci -q get podkop.main.local_subnet_lists)" = /tmp/pg-unrelated.lst
+nft list tables > "$tmp/tables"
+! grep -Fxq 'table inet PodkopTable' "$tmp/tables" || exit 1
+echo PASS_VM_PODKOP_UNINSTALL_REMOVE_LKG
 phase=complete
 trap - EXIT INT TERM
 rm -rf "$tmp"

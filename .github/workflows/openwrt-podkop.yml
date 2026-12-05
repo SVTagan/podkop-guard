@@ -9,6 +9,8 @@ on:
       - tests/openwrt-podkop-runtime.sh
       - tests/podkop-lab-peer.py
       - podkop-guard
+      - podkop-guard.init
+      - uninstall.sh
       - tests/openwrt-qemu.py
       - tests/openwrt-vm-common.sh
       - .github/workflows/openwrt-podkop.yml
@@ -83,9 +85,10 @@ jobs:
           printf '%s  %s\n' "$digest" "vm-input/$asset" | sha256sum -c -
           sh -n tests/openwrt-podkop-install.sh
           sh -n tests/openwrt-podkop-runtime.sh
+          sh -n uninstall.sh
           python3 -m py_compile tests/podkop-lab-peer.py
           python3 -m py_compile tests/openwrt-qemu.py
-          cp tests/openwrt-vm-common.sh tests/openwrt-podkop-install.sh tests/openwrt-podkop-runtime.sh podkop-guard vm-input/
+          cp tests/openwrt-vm-common.sh tests/openwrt-podkop-install.sh tests/openwrt-podkop-runtime.sh podkop-guard podkop-guard.init uninstall.sh vm-input/
           truncate -s 16M openwrt-test-bundle.img
           mkfs.ext4 -F -q -d vm-input openwrt-test-bundle.img
       - name: Verify genuine upstream runtime in disposable OpenWrt

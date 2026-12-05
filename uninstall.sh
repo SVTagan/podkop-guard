@@ -5,6 +5,7 @@ set -u
 INIT="/etc/init.d/podkop-guard"
 WORKER="/usr/bin/podkop-guard"
 STATE_DIR="/etc/podkop-guard"
+RC_DIR="/etc/rc.d"
 LKG_SUBNETS="$STATE_DIR/lkg-subnets.lst"
 KEEP_LKG="${KEEP_LKG:-0}"
 
@@ -16,26 +17,120 @@ warn() {
     printf '[WARN] %s\n' "$*" >&2
 }
 
+fail() {
+    printf '[ERROR] %s\n' "$*" >&2
+    exit 1
+}
+
 [ "$(id -u)" = "0" ] || {
     printf '[ERROR] Run this uninstaller as root.\n' >&2
     exit 1
 }
 
+case "$KEEP_LKG" in 0|1) ;; *) fail "KEEP_LKG must be 0 or 1." ;; esac
+for cmd in uci ubus jq; do
+    command -v "$cmd" >/dev/null 2>&1 || fail "$cmd is required for safe removal."
+done
+
+# An absent option is normal; an unreadable section is not proof of
+# absence. Never print the user's Podkop configuration.
+read_reference() {
+    local section values
+    section=$(uci -q show podkop.main 2>/dev/null) || return 2
+    printf '%s\n' "$section" | grep -q '^podkop\.main=' || return 2
+    if ! printf '%s\n' "$section" | grep -q '^podkop\.main\.local_subnet_lists='; then
+        return 1
+    fi
+    values=$(uci -q get podkop.main.local_subnet_lists 2>/dev/null) || return 2
+    printf '%s\n' "$values" | tr ' ' '\n' | grep -Fxq "$LKG_SUBNETS"
+}
+check_reference() {
+    pending=$(uci changes podkop 2>/dev/null) ||
+        fail "Cannot inspect pending Podkop changes; files retained."
+    [ -z "$pending" ] || fail "Pending Podkop changes exist; resolve them first. Files retained."
+    reference=0
+    read_reference || reference=$?
+    [ "$reference" -le 1 ] || fail "Cannot inspect LKG reference; files retained."
+}
+check_reference
+
+# procd may unregister a service before its process exits. Retain the
+# native PIDs and require both registration and these PIDs to disappear.
+raw=$(ubus -t 5 call service list '{"name":"podkop-guard"}') ||
+    fail "Cannot inspect Guard service; files retained."
+pids=$(printf '%s\n' "$raw" | jq -ers '
+    if length != 1 then error("invalid reply") else .[0] end |
+    if type != "object" then error("invalid reply")
+    elif length == 0 then ""
+    elif keys == ["podkop-guard"] and (.["podkop-guard"]|type=="object") then
+        .["podkop-guard"] |
+        if has("instances")|not then ""
+        elif (.instances|type)!="object" then error("invalid instances")
+        else [.instances[] |
+            if type!="object" or (.running|type)!="boolean" then error("invalid instance")
+            elif .running then
+                .pid | if type=="number" and .>1 and .<=2147483647 and floor==. then tostring
+                else error("invalid pid") end
+            elif has("pid") then error("unexpected stopped pid")
+            else empty end] | join(" ")
+        end
+    else error("unexpected service") end
+') || fail "Invalid Guard service reply; files retained."
+
 if [ -x "$INIT" ]; then
     info "Stopping and disabling podkop-guard..."
-    "$INIT" stop >/dev/null 2>&1 || true
-    "$INIT" disable >/dev/null 2>&1 || true
+    "$INIT" stop >/dev/null 2>&1 || fail "Guard stop failed; files retained."
+else
+    [ ! -e "$INIT" ] && [ ! -L "$INIT" ] ||
+        fail "Guard init is not executable; files retained."
+fi
+elapsed=0
+while :; do
+    raw=$(ubus -t 5 call service list '{"name":"podkop-guard"}') ||
+        fail "Cannot verify Guard stop; files retained."
+    absent=$(printf '%s\n' "$raw" | jq -ers '
+        if length==1 and (.[0]|type=="object") then
+            if (.[0]|length)==0 then "yes"
+            elif (.[0]|keys)==["podkop-guard"] then "no"
+            else error("unexpected service") end
+        else error("invalid reply") end
+    ') || fail "Invalid Guard stop reply; files retained."
+    alive=0
+    for pid in $pids; do
+        [ ! -d "/proc/$pid" ] || alive=1
+    done
+    [ "$absent" = yes ] && [ "$alive" -eq 0 ] && break
+    [ -x "$INIT" ] && [ "$elapsed" -lt 75 ] ||
+        fail "Guard is still registered or running; files retained."
+    sleep 1
+    elapsed=$((elapsed + 1))
+done
+if [ -x "$INIT" ]; then
+    "$INIT" disable >/dev/null 2>&1 || fail "Guard disable failed; files retained."
+    if "$INIT" enabled >/dev/null 2>&1; then
+        fail "Guard is still enabled; files retained."
+    fi
+fi
+for link in "$RC_DIR"/[SK][0-9][0-9]podkop-guard; do
+    [ ! -e "$link" ] && [ ! -L "$link" ] ||
+        fail "Guard boot link remains; files retained."
+done
+
+check_reference
+if [ "$reference" -eq 0 ]; then
+    info "Removing podkop-guard Local Subnet List entry from Podkop..."
+    uci -q del_list "podkop.main.local_subnet_lists=$LKG_SUBNETS" >/dev/null 2>&1 ||
+        fail "Could not remove LKG reference; files retained."
+    uci commit podkop >/dev/null 2>&1 ||
+        fail "Could not commit Podkop configuration; files retained."
+    check_reference
+    [ "$reference" -eq 1 ] || fail "Cannot verify removal of LKG reference; files retained."
+    warn "Podkop was not reloaded automatically. Reload it manually when convenient."
 fi
 
-if command -v uci >/dev/null 2>&1; then
-    if uci -q get podkop.main.local_subnet_lists 2>/dev/null | tr ' ' '\n' | grep -Fxq "$LKG_SUBNETS"; then
-        info "Removing podkop-guard Local Subnet List entry from Podkop..."
-        uci -q del_list "podkop.main.local_subnet_lists=$LKG_SUBNETS" >/dev/null 2>&1 || \
-            warn "Could not remove ${LKG_SUBNETS} from podkop.main.local_subnet_lists."
-        uci commit podkop >/dev/null 2>&1 || warn "Could not commit Podkop configuration."
-        warn "Podkop was not reloaded automatically. Reload it manually when convenient."
-    fi
-
+# Optional LuCI cleanup must not commit unrelated pending edits.
+luci_pending=$(uci changes luci 2>/dev/null) || luci_pending=unknown
+if [ -z "$luci_pending" ]; then
     luci_changed=0
     for section in \
         podkop_guard_status \
@@ -56,15 +151,16 @@ if command -v uci >/dev/null 2>&1; then
             warn "Could not commit LuCI configuration."
         fi
     fi
+else
+    warn "LuCI configuration unavailable or has pending changes; optional cleanup skipped."
 fi
 
-rm -f "$INIT" "$WORKER"
-rm -f /etc/rc.d/S98podkop-guard /etc/rc.d/K01podkop-guard 2>/dev/null || true
+rm -f "$INIT" "$WORKER" || fail "Could not remove Guard files; LKG retained."
 
 if [ "$KEEP_LKG" = "1" ]; then
     info "Keeping persistent LKG data in ${STATE_DIR}."
 else
-    rm -rf "$STATE_DIR"
+    rm -rf "$STATE_DIR" || fail "Could not remove all persistent LKG data."
     info "Removed persistent LKG data from ${STATE_DIR}."
 fi
 
