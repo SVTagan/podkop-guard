@@ -79,7 +79,18 @@ PG_NFT
         test -x /usr/bin/podkop
         test -x /etc/init.d/podkop
         test -r /etc/config/podkop
-        test "$(/usr/bin/podkop show_version)" = 0.7.24
+        # IPK builds prefix PKG_VERSION with v; APK builds do not.
+        # Check the exact upstream value, not just a version substring.
+        case "$PG_VM_PKG" in
+            opkg) expected_version=v0.7.24 ;;
+            apk) expected_version=0.7.24 ;;
+        esac
+        actual_version=$(/usr/bin/podkop show_version)
+        printf 'VM_PODKOP_VERSION expected=%s actual=%s\n' "$expected_version" "$actual_version"
+        [ "$actual_version" = "$expected_version" ] || {
+            echo 'FAIL_VM_PODKOP_PACKAGE_VERSION' >&2
+            exit 1
+        }
         test "$(uci -q get podkop.main.connection_type)" = proxy
         test "$(uci -q get podkop.main.proxy_string)" = ""
         # Stock postinst may try to start the service. No test proxy or
