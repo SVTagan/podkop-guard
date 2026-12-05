@@ -10,12 +10,19 @@ vm_pkg_installed sing-box
 worker=/mnt/pg-bundle/podkop-guard
 test -r "$worker"
 tmp=$(mktemp -d /tmp/pg-upstream.XXXXXX)
+monitor_pid=
 cleanup() {
     rc=$?
     trap - EXIT INT TERM
+    if [ -n "$monitor_pid" ]; then
+        kill -TERM "$monitor_pid" 2>/dev/null || :
+        wait "$monitor_pid" 2>/dev/null || :
+    fi
+    nft delete table inet pg_lab_peer_fault 2>/dev/null || :
     if [ "$rc" -ne 0 ]; then
         echo "FAIL_VM_PODKOP_RUNTIME phase=$phase rc=$rc" >&2
         test ! -f "$tmp/check" || cat "$tmp/check"
+        test ! -f "$tmp/monitor" || cat "$tmp/monitor"
         logread | tail -n 45 || :
     fi
     /etc/init.d/podkop stop >/dev/null 2>&1 || :
@@ -128,6 +135,151 @@ cat "$tmp/monitor"
 grep -Fxq 'MONITOR_END completed=3 confirmations=0 action=none' "$tmp/monitor"
 sha256sum -c "$tmp/config.sha"
 echo PASS_VM_PODKOP_GUARD_OBSERVE
+
+# B6.3c: genuine lifecycle and failure boundaries, not recovery.
+native_pid() {
+    ubus -t 5 call service list '{"name":"sing-box","verbose":true}' |
+        jq -er '[.["sing-box"].instances[] | select(.running==true and (.pid|type=="number") and .pid>1)] |
+            if length==1 then .[0].pid else error("expected one running instance") end'
+}
+uptime_seconds() { cut -d. -f1 /proc/uptime; }
+
+await_healthy() {
+    local since now expected observed rc old_pid="${1:-none}"
+    since=$(uptime_seconds)
+    while :; do
+        expected=$(native_pid 2>/dev/null) || expected=none
+        if [ "$expected" != none ] && [ "$expected" != "$old_pid" ]; then
+            rc=0
+            sh "$worker" watchdog-check > "$tmp/check" 2>&1 || rc=$?
+            if [ "$rc" -eq 0 ] &&
+                grep -Fq "WATCHDOG state=HEALTHY_SAMPLED pid=$expected dns=fakeip nft=present" "$tmp/check"; then
+                observed=$(native_pid 2>/dev/null) || observed=none
+                if [ "$observed" = "$expected" ]; then
+                    pid=$expected
+                    cat "$tmp/check"
+                    return 0
+                fi
+            fi
+        fi
+        now=$(uptime_seconds)
+        [ "$((now - since))" -lt 45 ] || return 1
+        sleep 1
+    done
+}
+
+start_monitor() {
+    local since now
+    PODKOP_GUARD_WATCH_GRACE=10 PODKOP_GUARD_WATCH_CHANGES_ONLY=0 \
+        sh "$worker" watchdog-monitor 8 1 > "$tmp/monitor" 2>&1 &
+    monitor_pid=$!
+    since=$(uptime_seconds)
+    while ! grep -Fxq "MONITOR sample=1/8 state=HEALTHY_SAMPLED phase=HEALTHY pid=$pid streak=0" "$tmp/monitor"; do
+        kill -0 "$monitor_pid" 2>/dev/null || return 1
+        now=$(uptime_seconds)
+        [ "$((now - since))" -lt 12 ] || return 1
+        sleep 0.1
+    done
+}
+
+finish_monitor() {
+    local rc=0
+    wait "$monitor_pid" || rc=$?
+    monitor_pid=
+    cat "$tmp/monitor"
+    [ "$rc" -eq 0 ] &&
+        grep -Fxq 'MONITOR_END completed=8 confirmations=0 action=none' "$tmp/monitor"
+}
+
+for operation in list_update reload restart; do
+    phase="native_$operation"
+    before=$pid
+    start_monitor
+    # Use the actual upstream CLI, never manufacture maintenance argv,
+    # alter a PID marker or override the procd registration.
+    /usr/bin/podkop "$operation"
+    finish_monitor
+    case "$operation" in
+        reload|restart)
+            grep -Eq '^MONITOR sample=.* state=TRANSITION phase=TRANSITION .*reason=(podkop_lifecycle|list_update)$' "$tmp/monitor"
+            await_healthy "$before"
+            ;;
+        list_update)
+            # A very short operation may fit between samples. Record
+            # that limit rather than claim a transition was observed.
+            if grep -Eq '^MONITOR sample=.* state=TRANSITION phase=TRANSITION .*reason=list_update$' "$tmp/monitor"; then
+                echo VM_PODKOP_LIST_UPDATE_TRANSITION_OBSERVED
+            else
+                echo VM_PODKOP_LIST_UPDATE_TRANSITION_NOT_SAMPLED
+            fi
+            await_healthy
+            [ "$pid" = "$before" ]
+            ;;
+    esac
+    printf 'PASS_VM_PODKOP_NATIVE_LIFECYCLE operation=%s before=%s after=%s\n' "$operation" "$before" "$pid"
+done
+
+phase=native_respawn
+# Only the registered, verified sing-box in this disposable guest may be
+# terminated. Do not set or change procd's upstream respawn policy.
+before=$pid
+sha256sum "$config" > "$tmp/config.sha"
+start_monitor
+ubus -t 5 call service list '{"name":"sing-box","verbose":true}' > "$tmp/procd"
+jq -ec --argjson pid "$before" '
+    [.["sing-box"].instances[] | select(.running==true and .pid==$pid) | .respawn |
+        select(type=="object" and (.timeout|type=="number") and (.retry|type=="number"))] |
+    if length==1 then .[0] else error("native respawn policy unavailable") end
+' "$tmp/procd"
+[ "$(native_pid)" = "$before" ]
+[ "$(readlink -f "/proc/$before/exe")" = /usr/bin/sing-box ]
+kill -KILL "$before"
+finish_monitor
+await_healthy "$before"
+sha256sum -c "$tmp/config.sha"
+printf 'PASS_VM_PODKOP_NATIVE_RESPAWN before=%s after=%s\n' "$before" "$pid"
+
+phase=external_peer_failure
+# Reject only the fixture SOCKS endpoint, not WAN, DNS or Podkop rules.
+# Prove the path works immediately before and after the controlled fault.
+peer_request() {
+    local fake
+    fake=$(query_fakeip 127.0.0.1 pg-fixture.example.com) || return 1
+    curl --noproxy '*' --connect-timeout 4 --max-time 10 -fsS \
+        --resolve "pg-fixture.example.com:18080:$fake" \
+        http://pg-fixture.example.com:18080/pg-probe
+}
+[ "$(peer_request)" = PG_PODKOP_LAB_PEER_OK ]
+before=$pid
+sha256sum "$config" > "$tmp/config.sha"
+nft -f - <<'PG_FAULT'
+add table inet pg_lab_peer_fault
+add chain inet pg_lab_peer_fault output { type filter hook output priority -10; policy accept; }
+add rule inet pg_lab_peer_fault output ip daddr 10.0.2.2 tcp dport 19080 counter reject with tcp reset
+PG_FAULT
+# DNS must remain healthy; an unrelated DNS failure is not proof of
+# proxy unavailability. Prove the targeted rejection was exercised.
+fake=$(query_fakeip 127.0.0.1 pg-fixture.example.com)
+rc=0
+curl --noproxy '*' --connect-timeout 4 --max-time 10 -fsS \
+    --resolve "pg-fixture.example.com:18080:$fake" \
+    http://pg-fixture.example.com:18080/pg-probe > "$tmp/peer-fault" 2>&1 || rc=$?
+printf 'VM_PODKOP_PEER_FAULT curl_rc=%s\n' "$rc"
+[ "$rc" -ne 0 ]
+nft -j list chain inet pg_lab_peer_fault output |
+    jq -e 'any(.nftables[] | .rule.expr[]?; (.counter.packets // 0)>0)' >/dev/null
+PODKOP_GUARD_WATCH_GRACE=0 PODKOP_GUARD_WATCH_CHANGES_ONLY=0 \
+    sh "$worker" watchdog-monitor 3 2 > "$tmp/monitor"
+cat "$tmp/monitor"
+[ "$(grep -c "state=HEALTHY_SAMPLED phase=HEALTHY pid=$before streak=0" "$tmp/monitor")" -eq 3 ]
+grep -Fxq 'MONITOR_END completed=3 confirmations=0 action=none' "$tmp/monitor"
+[ "$(native_pid)" = "$before" ]
+sha256sum -c "$tmp/config.sha"
+nft delete table inet pg_lab_peer_fault
+[ "$(peer_request)" = PG_PODKOP_LAB_PEER_OK ]
+await_healthy
+[ "$pid" = "$before" ]
+echo PASS_VM_PODKOP_EXTERNAL_PEER_INDEPENDENCE
 
 phase=stop
 /etc/init.d/podkop stop
