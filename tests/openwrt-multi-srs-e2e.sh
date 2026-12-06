@@ -320,5 +320,7 @@ echo PASS_VM_CACHE_VALIDATOR_TERMINATION
 
 TMPDIR=/etc sh /mnt/pg-bundle/lkg-commit-safety.sh /mnt/pg-bundle/podkop-guard
 echo PASS_VM_LKG_COMMIT_ROLLBACK
+sh /mnt/pg-bundle/lkg-subnet-safety.sh /mnt/pg-bundle/podkop-guard
+echo PASS_VM_LKG_SUBNET_CLI_SAFETY
 
 echo OPENWRT_MULTI_SRS_CACHE_E2E_PASS

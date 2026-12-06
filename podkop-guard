@@ -241,6 +241,19 @@ ruleset_extract_plain_cidrs() {
     ' "$1"
 }
 
+# A successful sort must not hide a failed or partial CIDR extraction.
+write_subnet_candidate() {
+    if ! ruleset_extract_plain_cidrs "$1" > "$2"; then
+        err "cannot extract unconditional CIDRs"
+        return 1
+    fi
+    if ! sort -u "$2" > "$3"; then
+        err "cannot sort unconditional CIDRs"
+        return 1
+    fi
+    rm -f "$2" || return 1
+}
+
 ruleset_conditional_metrics() {
     run_nice jq -r '
       def items: if type == "array" then .[] else . end;
@@ -321,12 +334,9 @@ build_ruleset_candidate() {
         return 1
     fi
 
-    if ! ruleset_extract_plain_cidrs "$combined" | sort -u > "$candidate_subnets"; then
-        err "cannot derive subnet LKG"
-        return 1
-    fi
+    write_subnet_candidate "$combined" "$UPDATE_WORK/cidrs.raw" "$candidate_subnets" || return 1
 
-    count="$(wc -l < "$candidate_subnets" | tr -d ' ')"
+    count="$(wc -l < "$candidate_subnets")" || return 1
     local metrics
     metrics="$(ruleset_conditional_metrics "$combined")" || return 1
     special_count="${metrics%% *}"
@@ -715,7 +725,7 @@ refresh_snapshot() {
 }
 
 verify_lkg() {
-    local json
+    local json rc=0
 
     need jq || return 1
     need sing-box || return 1
@@ -742,13 +752,48 @@ verify_lkg() {
         ((.type // "default") != "default") or
         ((keys_unsorted - ["type","domain_suffix","ip_cidr"]) | length) > 0
       )] | length | tostring)
-    ' "$json"
+    ' "$json" || rc=$?
 
-    rm -f "$json"
+    rm -f "$json" || return 1
+    [ "$rc" -eq 0 ] || err "cannot inspect LKG ruleset"
+    return "$rc"
+}
+
+derive_subnets_inner() {
+    local json="$1" raw="$2" new="$3" count metrics special_count skipped_cidrs
+
+    if ! run_nice sing-box rule-set decompile --output "$json" "$LKG_SRS" >/dev/null 2>&1; then
+        err "cannot decompile $LKG_SRS"
+        return 1
+    fi
+    write_subnet_candidate "$json" "$raw" "$new" || return 1
+    count="$(wc -l < "$new")" || return 1
+    if ! [ "$count" -gt 0 ]; then
+        warn "no unconditional CIDRs; existing subnet LKG was not replaced"
+        return 1
+    fi
+    metrics="$(ruleset_conditional_metrics "$json")" || return 1
+    special_count="${metrics%% *}"
+    skipped_cidrs="${metrics#* }"
+
+    if [ -f "$LKG_SUBNETS" ] && cmp -s "$new" "$LKG_SUBNETS"; then
+        log "subnet LKG unchanged ($count CIDRs)"
+    else
+        # Apply the final mode to the private staged file before publishing.
+        if ! chmod 0644 "$new" || ! mv -fT "$new" "$LKG_SUBNETS"; then
+            err "cannot publish subnet LKG"
+            return 1
+        fi
+        log "updated $LKG_SUBNETS ($count CIDRs)"
+    fi
+    if [ "${special_count:-0}" -gt 0 ]; then
+        warn "skipped ${skipped_cidrs:-0} CIDRs from $special_count conditional rule(s)"
+    fi
+    return 0
 }
 
 derive_subnets() {
-    local json new count special_count skipped_cidrs rc
+    local work new rc=0
 
     need jq || return 1
     need sing-box || return 1
@@ -761,43 +806,14 @@ derive_subnets() {
         return 1
     }
 
-    json="$(mktemp /tmp/podkop-guard-lkg.XXXXXX)" || return 1
-    new="$STATE_DIR/.lkg-subnets.lst.new.$$"
-    rc=1
-
-    if run_nice sing-box rule-set decompile --output "$json" "$LKG_SRS" >/dev/null 2>&1 &&
-       ruleset_extract_plain_cidrs "$json" | sort -u > "$new"; then
-
-        count="$(wc -l < "$new" | tr -d ' ')"
-        if [ "${count:-0}" -eq 0 ]; then
-            warn "no unconditional CIDRs; existing subnet LKG was not replaced"
-            rm -f "$json" "$new"
-            return 1
-        fi
-        local metrics
-        metrics="$(ruleset_conditional_metrics "$json")" || {
-            rm -f "$json" "$new"
-            return 1
-        }
-        special_count="${metrics%% *}"
-        skipped_cidrs="${metrics#* }"
-
-        if [ -f "$LKG_SUBNETS" ] && cmp -s "$new" "$LKG_SUBNETS"; then
-            log "subnet LKG unchanged ($count CIDRs)"
-        else
-            mv "$new" "$LKG_SUBNETS" && chmod 0644 "$LKG_SUBNETS" &&
-                log "updated $LKG_SUBNETS ($count CIDRs)"
-        fi
-
-        if [ "${special_count:-0}" -gt 0 ]; then
-            warn "skipped ${skipped_cidrs:-0} CIDRs from $special_count conditional rule(s)"
-        fi
-        rc=0
-    else
-        err "cannot derive subnet LKG"
-    fi
-
-    rm -f "$json" "$new"
+    work="$(mktemp -d /tmp/podkop-guard-derive.XXXXXX)" || return 1
+    new="$(mktemp "$STATE_DIR/.lkg-subnets.lst.new.XXXXXX")" || {
+        rm -rf "$work"
+        return 1
+    }
+    derive_subnets_inner "$work/lkg.json" "$work/cidrs.raw" "$new" || rc=$?
+    rm -f "$new" || rc=1
+    rm -rf "$work" || rc=1
     return "$rc"
 }
 
