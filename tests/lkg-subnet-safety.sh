@@ -19,6 +19,9 @@ sed '/^case "\${1:-}" in$/,$d' "$worker" > "$tmp/functions"
 PODKOP_GUARD_DIR="$tmp/state"
 . "$tmp/functions"
 UPDATE_WORK="$tmp/work"
+UPDATE_LOCK="$tmp/lease-root"
+LEGACY_UPDATE_LOCK="$tmp/legacy"
+LIFECYCLE_LOCK="$tmp/lifecycle"
 PG_FAULT=none
 export LC_ALL=C
 
@@ -84,7 +87,7 @@ persist_candidates() { : > "$tmp/persist-called"; }
 passed=0
 ok() { passed=$((passed + 1)); printf 'PASS %s\n' "$1"; }
 setup() {
-    rm -rf "$STATE_DIR" "$UPDATE_WORK"
+    rm -rf "$STATE_DIR" "$UPDATE_WORK" "$UPDATE_LOCK"
     mkdir -p "$STATE_DIR" "$UPDATE_WORK"
     command cp "$tmp/source.json" "$STATE_DIR/lkg.srs"
     command cp "$tmp/old" "$LKG_SUBNETS"
@@ -102,6 +105,7 @@ assert_state() {
     cmp -s "$STATE_DIR/lkg.srs" "$2"
     [ "$(cat "$CACHE_LKG")" = old-cache ]
     [ "$(LC_ALL=C ls -ldn "$LKG_SUBNETS" | awk 'NR==1 {print $1}')" = '-rw-r--r--' ]
+    if [ -f "$UPDATE_LOCK/lease" ]; then (flock -n 6) 6>>"$UPDATE_LOCK/lease"; fi
     for path in "$STATE_DIR"/.lkg-subnets.lst.new.* "$tmp"/derive.* "$tmp"/verify.*; do
         [ ! -e "$path" ] && [ ! -L "$path" ] || exit 1
     done

@@ -205,12 +205,18 @@ if KEEP_LKG=0 sh /mnt/pg-bundle/uninstall.sh >/tmp/pg-e2e/busy.log 2>&1; then
 fi
 grep -Fq 'Guard maintenance lock unavailable' /tmp/pg-e2e/busy.log
 test -d /tmp/podkop-guard.lifecycle.lock
+test -f /tmp/podkop-guard-refresh.lock/lease
+if (flock -n 6) 6>>/tmp/podkop-guard-refresh.lock/lease; then
+    echo 'FAIL installer did not hold LKG lease' >&2; exit 1
+fi
 assert_old
 : > /tmp/pg-e2e/lock-release
 wait "$maintenance_pid" || { cat /tmp/pg-e2e/held-install.log; exit 1; }
 grep -Fq 'Guard files and service state committed successfully' /tmp/pg-e2e/held-install.log
 test ! -e /tmp/podkop-guard.lifecycle.lock
 assert_new
+(flock -n 6) 6>>/tmp/podkop-guard-refresh.lock/lease
+echo PASS_VM_INSTALL_LKG_LEASE
 echo PASS_VM_INSTALL_LIFECYCLE_LOCK
 ubus call service list '{"name":"podkop-guard"}' | grep -q '"instance1"'
 if ubus call service list '{"name":"podkop-guard"}' | grep -q '"watchdog"'; then

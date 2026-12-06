@@ -7,6 +7,8 @@ WORKER="/usr/bin/podkop-guard"
 STATE_DIR="/etc/podkop-guard"
 RC_DIR="/etc/rc.d"
 LIFECYCLE_LOCK="/tmp/podkop-guard.lifecycle.lock"
+UPDATE_LOCK="/tmp/podkop-guard-refresh.lock"
+LEGACY_UPDATE_LOCK="/tmp/podkop-guard-update.lock"
 LKG_SUBNETS="$STATE_DIR/lkg-subnets.lst"
 KEEP_LKG="${KEEP_LKG:-0}"
 
@@ -41,6 +43,27 @@ trap 'release_lifecycle_lock' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+
+# Hold the same stable-inode lease used by refresh and derive. Refuse busy
+# writers before package, service or persistent changes. Never unlink the
+# lease or explicitly unlock it: children may still inherit the descriptor.
+command -v flock >/dev/null 2>&1 || fail "flock is required; files retained."
+mkdir -m 700 "$UPDATE_LOCK" 2>/dev/null || :
+[ -d "$UPDATE_LOCK" ] && [ ! -L "$UPDATE_LOCK" ] ||
+    fail "Invalid LKG lease directory; files retained."
+listing=$(LC_ALL=C ls -ldn "$UPDATE_LOCK" 2>/dev/null) ||
+    fail "Cannot inspect LKG lease directory; files retained."
+uid=$(id -u) || fail "Cannot inspect lease owner; files retained."
+# Parse in a subshell without changing the installer's positional arguments.
+( set -- $listing; [ "$#" -ge 4 ] && [ "$1" = drwx------ ] && [ "$3" = "$uid" ] ) ||
+    fail "Invalid LKG lease directory ownership or mode; files retained."
+lease="$UPDATE_LOCK/lease"
+[ ! -L "$lease" ] && { [ ! -e "$lease" ] || [ -f "$lease" ]; } ||
+    fail "Invalid LKG lease file; files retained."
+exec 6>>"$lease"
+flock -n 6 2>/dev/null || fail "LKG refresh lease unavailable (busy or error); files retained."
+[ ! -e "$LEGACY_UPDATE_LOCK" ] && [ ! -L "$LEGACY_UPDATE_LOCK" ] ||
+    fail "Legacy refresh lock exists; files retained."
 
 for cmd in uci ubus jq; do
     command -v "$cmd" >/dev/null 2>&1 || fail "$cmd is required for safe removal."

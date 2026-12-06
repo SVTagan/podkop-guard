@@ -11,16 +11,17 @@ sed -e "s|^INIT=.*|INIT=\"$root/init\"|" \
     -e "s|^WORKER=.*|WORKER=\"$root/worker\"|" \
     -e "s|^STATE_DIR=.*|STATE_DIR=\"$root/state\"|" \
     -e "s|^RC_DIR=.*|RC_DIR=\"$root/rc\"|" \
-    -e "s|^LIFECYCLE_LOCK=.*|LIFECYCLE_LOCK=\"$root/tmp/podkop-guard.lifecycle.lock\"|" "$source" > "$tmp/uninstall"
+    -e "s|^LIFECYCLE_LOCK=.*|LIFECYCLE_LOCK=\"$root/tmp/podkop-guard.lifecycle.lock\"|" \
+    -e "s|^UPDATE_LOCK=.*|UPDATE_LOCK=\"$root/tmp/podkop-guard-refresh.lock\"|" \
+    -e "s|^LEGACY_UPDATE_LOCK=.*|LEGACY_UPDATE_LOCK=\"$root/tmp/podkop-guard-update.lock\"|" \
+    -e 's/^\[ "$(id -u)" = "0" \] || {$/[ "$(id -u)" = "$(id -u)" ] || {/' "$source" > "$tmp/uninstall"
 # Refuse to execute if any isolated path substitution was not made.
-for pair in "INIT=$root/init" "WORKER=$root/worker" "STATE_DIR=$root/state" "RC_DIR=$root/rc" "LIFECYCLE_LOCK=$root/tmp/podkop-guard.lifecycle.lock"; do
+# Only bypass root admission in this sandbox; keep the actual UID for flock ownership.
+grep -Fxq '[ "$(id -u)" = "$(id -u)" ] || {' "$tmp/uninstall"
+for pair in "INIT=$root/init" "WORKER=$root/worker" "STATE_DIR=$root/state" "RC_DIR=$root/rc" "LIFECYCLE_LOCK=$root/tmp/podkop-guard.lifecycle.lock" "UPDATE_LOCK=$root/tmp/podkop-guard-refresh.lock" "LEGACY_UPDATE_LOCK=$root/tmp/podkop-guard-update.lock"; do
     grep -Fxq "${pair%%=*}=\"${pair#*=}\"" "$tmp/uninstall"
 done
 export ROOT="$root" TEST_PID="$$"
-cat > "$mock/id" <<'SH'
-#!/bin/sh
-echo 0
-SH
 cat > "$mock/ubus" <<'SH'
 #!/bin/sh
 [ "$1 $2 $3 $4 $5" = '-t 5 call service list' ] || exit 9
@@ -92,6 +93,8 @@ PATH="$mock:$PATH"
 export PATH MODE
 passed=0
 lifecycle_lock="$root/tmp/podkop-guard.lifecycle.lock"
+update_lock="$root/tmp/podkop-guard-refresh.lock"
+legacy_lock="$root/tmp/podkop-guard-update.lock"
 setup() {
     rm -rf "$root"
     mkdir -p "$root/state" "$root/rc" "$root/tmp"
@@ -133,6 +136,35 @@ for shape in directory file symlink; do
     esac
     passed=$((passed + 1))
     echo "PASS uninstall_lifecycle_$shape"
+done
+assert_retained() {
+    [ -x "$root/init" ] && [ "$(cat "$root/worker")" = worker ]
+    [ "$(cat "$root/state/lkg-subnets.lst")" = lkg ]
+    [ -e "$root/ref" ] && [ -e "$root/running" ] && [ -L "$root/rc/S98podkop-guard" ]
+    [ ! -s "$root/uci.log" ]
+    assert_unlocked
+}
+MODE=ok
+setup
+mkdir -m 700 "$update_lock"
+(
+    flock -n 6
+    if KEEP_LKG=0 sh "$tmp/uninstall" > "$tmp/out" 2>&1; then exit 1; fi
+    grep -Fq 'LKG refresh lease unavailable' "$tmp/out"
+    assert_retained
+) 6>>"$update_lock/lease"
+(flock -n 6) 6>>"$update_lock/lease"
+passed=$((passed + 1)); echo PASS uninstall_busy_refresh
+for shape in legacy root_mode lease_symlink; do
+    setup
+    case "$shape" in
+        legacy) mkdir "$legacy_lock" ;;
+        root_mode) mkdir -m 755 "$update_lock" ;;
+        lease_symlink) mkdir -m 700 "$update_lock"; ln -s "$root/nonexistent" "$update_lock/lease" ;;
+    esac
+    if KEEP_LKG=0 sh "$tmp/uninstall" > "$tmp/out" 2>&1; then exit 1; fi
+    assert_retained
+    passed=$((passed + 1)); echo "PASS uninstall_refuses_$shape"
 done
 for MODE in rpc_fail bad_reply bad_pid stop_fail verify_rpc_fail registration_stays pid_stays disable_fail link_stays pending read_fail get_fail del_fail commit_fail ref_stays; do
     setup

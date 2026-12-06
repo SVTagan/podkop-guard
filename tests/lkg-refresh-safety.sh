@@ -5,6 +5,7 @@ worker="${1:-./podkop-guard}"
 tmp=$(mktemp -d)
 lock="$tmp/refresh.lock"
 legacy="$tmp/legacy.lock"
+lifecycle="$tmp/lifecycle.lock"
 state="$tmp/lkg"
 ready="$tmp/ready"
 release="$tmp/release"
@@ -29,9 +30,11 @@ trap 'exit 1' INT TERM HUP
 [ "$(grep -Fxc 'case "${1:-}" in' "$worker")" -eq 1 ]
 sed -e "s|^UPDATE_LOCK=.*|UPDATE_LOCK=\"$lock\"|" \
     -e "s|^LEGACY_UPDATE_LOCK=.*|LEGACY_UPDATE_LOCK=\"$legacy\"|" \
+    -e "s|^LIFECYCLE_LOCK=.*|LIFECYCLE_LOCK=\"$lifecycle\"|" \
     -e '/^case "\${1:-}" in$/,$d' "$worker" > "$tmp/worker"
 grep -Fxq "UPDATE_LOCK=\"$lock\"" "$tmp/worker"
 grep -Fxq "LEGACY_UPDATE_LOCK=\"$legacy\"" "$tmp/worker"
+grep -Fxq "LIFECYCLE_LOCK=\"$lifecycle\"" "$tmp/worker"
 ! grep -Fq 'case "${1:-}" in' "$tmp/worker" || exit 1
 export PODKOP_GUARD_DIR="$state" PG_READY="$ready" PG_RELEASE="$release"
 export PG_HOLD="$tmp/hold"
@@ -85,7 +88,15 @@ flock() {
     [ "$PG_MODE" != flock_fail ] || return 1
     command flock "$@"
 }
+# The public derive wrapper and lease are real. Hold only the synthetic
+# inner operation, which stands in for decompile/sort/publish.
+need() { return 0; }
+derive_subnets_inner() {
+    [ "$PG_MODE" != hold ] || sh "$PG_HOLD" || return 1
+    printf 'derived-subnets\n' > "$LKG_SUBNETS"
+}
 case "$1" in
+    derive-subnets) derive_subnets ;;
     refresh) refresh_snapshot 1 ;;
     refresh-test) refresh_snapshot 0 ;;
     cycle) refresh_snapshot 0 && sh "$PG_HOLD" ;;
@@ -96,7 +107,7 @@ SH
 passed=0
 ok() { passed=$((passed + 1)); printf 'PASS %s\n' "$1"; }
 setup() {
-    rm -rf "$lock" "$legacy" "$state"
+    rm -rf "$lock" "$legacy" "$state" "$lifecycle"
     rm -f "$ready" "$release"
     mkdir "$state"
     printf 'old-srs\n' > "$state/lkg.srs"
@@ -257,6 +268,8 @@ hold_refresh
 assert_blocked refresh
 assert_blocked refresh-test
 ok concurrent_refresh_refused
+assert_blocked derive-subnets
+ok derive_refused_during_refresh
 start_idle_daemon
 stop_idle_daemon
 assert_blocked refresh
@@ -301,4 +314,52 @@ done
 run ok refresh-test
 [ "$rc" -eq 0 ]; assert_clean; assert_state old
 ok signal_KILL_workspace_reclaimed
+
+# The reverse ordering: a real derive lease excludes both refresh modes.
+setup
+PG_MODE=hold sh "$tmp/worker" derive-subnets > "$tmp/owner.log" 2>&1 &
+owner=$!
+i=0
+while [ ! -s "$ready" ]; do
+    kill -0 "$owner" 2>/dev/null || exit 1
+    [ "$i" -lt 10 ] || exit 1
+    sleep 1
+    i=$((i + 1))
+done
+if lease_free; then exit 1; fi
+for op in refresh refresh-test derive-subnets; do
+    run ok "$op"
+    [ "$rc" -ne 0 ]
+    grep -Fq 'refresh lease unavailable (busy or error)' "$tmp/out"
+    assert_state old
+done
+ok derive_holds_shared_lease
+finish_refresh
+[ "$(cat "$state/lkg-subnets.lst")" = derived-subnets ]
+assert_clean
+run ok refresh
+[ "$rc" -eq 0 ]; assert_state new; assert_clean
+ok refresh_after_derive
+
+for marker in "$legacy" "$lifecycle" "$state/.refresh-rollback"; do
+    setup
+    mkdir "$marker"
+    printf 'retained\n' > "$marker/keep"
+    run ok derive-subnets
+    [ "$rc" -ne 0 ]
+    [ "$(cat "$marker/keep")" = retained ]
+    rm -rf "$marker"
+    assert_state old; assert_clean
+    ok "derive_refuses_$(basename "$marker")"
+done
+setup
+mkdir "$lifecycle"
+for op in refresh refresh-test; do
+    run ok "$op"
+    [ "$rc" -ne 0 ]
+    grep -Fq 'Guard maintenance lock exists' "$tmp/out"
+    assert_state old; assert_clean
+done
+[ -d "$lifecycle" ]
+ok maintenance_marker_blocks_refresh
 printf 'PASS: %s LKG refresh ownership and cleanup scenarios\n' "$passed"

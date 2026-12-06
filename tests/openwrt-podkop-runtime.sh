@@ -502,6 +502,13 @@ if PATH="$tmp/lock-bin:$PATH" PODKOP_GUARD_SKIP_LUCI=1 \
 fi
 grep -Fq 'Guard maintenance lock unavailable' "$tmp/busy"
 test -d /tmp/podkop-guard.lifecycle.lock
+# The held uninstaller owns the same lease as all three public LKG writers.
+for op in refresh refresh-test derive-subnets; do
+    if /usr/bin/podkop-guard "$op" > "$tmp/busy" 2>&1; then
+        echo "FAIL $op accepted during uninstall" >&2; exit 1
+    fi
+    grep -Fq 'refresh lease unavailable (busy or error)' "$tmp/busy"
+done
 test -x /usr/bin/podkop-guard
 test -x /etc/init.d/podkop-guard
 /etc/init.d/podkop-guard running watchdog
@@ -512,6 +519,8 @@ wait "$maintenance_pid" || { cat "$tmp/held-uninstall"; exit 1; }
 maintenance_pid=
 cat "$tmp/held-uninstall"
 test ! -e /tmp/podkop-guard.lifecycle.lock
+(flock -n 6) 6>>/tmp/podkop-guard-refresh.lock/lease
+echo PASS_VM_UNINSTALL_LKG_LEASE
 echo PASS_VM_UNINSTALL_LIFECYCLE_LOCK
 test ! -e /usr/bin/podkop-guard
 test ! -e /etc/init.d/podkop-guard

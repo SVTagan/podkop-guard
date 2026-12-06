@@ -26,6 +26,7 @@ CACHE_TEST_TIMEOUT="${PODKOP_GUARD_CACHE_TEST_TIMEOUT:-10}"
 
 LEGACY_UPDATE_LOCK="/tmp/podkop-guard-update.lock"
 UPDATE_LOCK="/tmp/podkop-guard-refresh.lock"
+LIFECYCLE_LOCK="/tmp/podkop-guard.lifecycle.lock"
 UPDATE_WORK=""
 SYSLOG_MODE="${PODKOP_GUARD_SYSLOG:-0}"
 STOP_REQUESTED=0
@@ -669,9 +670,7 @@ refresh_snapshot_inner() {
     return 0
 }
 
-refresh_snapshot_locked() {
-    local persist="$1" rc UPDATE_KEEP_WORK=0
-
+acquire_update_lease() {
     flock -n 6 2>/dev/null || {
         err "refresh lease unavailable (busy or error)"
         return 1
@@ -683,11 +682,25 @@ refresh_snapshot_locked() {
         return 1
     fi
 
-    if [ "$persist" = 1 ] &&
-       { [ -e "$STATE_DIR/.refresh-rollback" ] || [ -L "$STATE_DIR/.refresh-rollback" ]; }; then
+    if [ -e "$LIFECYCLE_LOCK" ] || [ -L "$LIFECYCLE_LOCK" ]; then
+        err "Guard maintenance lock exists; inspect it before writing LKG"
+        return 1
+    fi
+    return 0
+}
+
+require_clean_commit() {
+    if [ -e "$STATE_DIR/.refresh-rollback" ] || [ -L "$STATE_DIR/.refresh-rollback" ]; then
         err "LKG commit staging unavailable; inspect $STATE_DIR/.refresh-rollback"
         return 1
     fi
+    return 0
+}
+
+refresh_snapshot_locked() {
+    local persist="$1" rc UPDATE_KEEP_WORK=0
+    acquire_update_lease || return 1
+    if [ "$persist" = 1 ]; then require_clean_commit || return 1; fi
 
     UPDATE_WORK="$UPDATE_LOCK/work"
     if [ -L "$UPDATE_WORK" ] || { [ -e "$UPDATE_WORK" ] && [ ! -d "$UPDATE_WORK" ]; }; then
@@ -792,13 +805,10 @@ derive_subnets_inner() {
     return 0
 }
 
-derive_subnets() {
+derive_subnets_locked() {
     local work new rc=0
-
-    need jq || return 1
-    need sing-box || return 1
-    need sort || return 1
-    need cmp || return 1
+    acquire_update_lease || return 1
+    require_clean_commit || return 1
     ensure_state_dir || return 1
 
     [ -s "$LKG_SRS" ] || {
@@ -815,6 +825,15 @@ derive_subnets() {
     rm -f "$new" || rc=1
     rm -rf "$work" || rc=1
     return "$rc"
+}
+
+derive_subnets() {
+    need jq || return 1
+    need sing-box || return 1
+    need sort || return 1
+    need cmp || return 1
+    prepare_update_lease || return 1
+    derive_subnets_locked 6>>"$UPDATE_LOCK/lease"
 }
 
 restore_cache_file() {

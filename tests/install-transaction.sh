@@ -201,6 +201,8 @@ PATH="$mock:$PATH"
 export PATH
 passed=0
 lifecycle_lock="$root/tmp/podkop-guard.lifecycle.lock"
+update_lock="$root/tmp/podkop-guard-refresh.lock"
+legacy_lock="$root/tmp/podkop-guard-update.lock"
 
 setup() {
     old=$1 running=$2 enabled=$3
@@ -290,6 +292,40 @@ for shape in directory file symlink; do
         ok "lifecycle_${shape}_preflight_$preflight"
     done
     export PODKOP_GUARD_PREFLIGHT_ONLY=0 MOCK_MISSING_JQ=0
+done
+
+# A real held refresh lease excludes installation and preflight before
+# package queries with side effects, downloads, service or UCI writes.
+for preflight in 0 1; do
+    setup 1 1 1
+    export PODKOP_GUARD_PREFLIGHT_ONLY="$preflight"
+    mkdir -m 700 "$update_lock"
+    (
+        flock -n 6
+        run_install
+        [ "$result" -ne 0 ]
+        printf '%s\n' "$output" | grep -Fq 'LKG refresh lease unavailable'
+        [ ! -s "$MOCK_PKG_LOG" ] && [ ! -s "$MOCK_CURL_LOG" ]
+        [ ! -s "$MOCK_SERVICE_LOG" ] && [ ! -s "$MOCK_UCI_LOG" ]
+        assert_files old; assert_state 1 1; assert_lkg; assert_no_stage
+    ) 6>>"$update_lock/lease"
+    (flock -n 6) 6>>"$update_lock/lease"
+    ok "install_busy_refresh_preflight_$preflight"
+done
+export PODKOP_GUARD_PREFLIGHT_ONLY=0
+for shape in legacy root_mode lease_symlink; do
+    setup 1 1 1
+    case "$shape" in
+        legacy) mkdir "$legacy_lock" ;;
+        root_mode) mkdir -m 755 "$update_lock" ;;
+        lease_symlink) mkdir -m 700 "$update_lock"; ln -s "$root/nonexistent" "$update_lock/lease" ;;
+    esac
+    run_install
+    [ "$result" -ne 0 ]
+    [ ! -s "$MOCK_PKG_LOG" ] && [ ! -s "$MOCK_CURL_LOG" ]
+    [ ! -s "$MOCK_SERVICE_LOG" ] && [ ! -s "$MOCK_UCI_LOG" ]
+    assert_files old; assert_state 1 1; assert_lkg; assert_no_stage
+    ok "install_refuses_$shape"
 done
 
 # Invalid sources must fail before even attempting package installation,
