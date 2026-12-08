@@ -126,7 +126,12 @@ assert_state() {
     [ "$(cat "$state/.other.new")" = unrelated ]
     [ ! -e "$state/.refresh-rollback" ] && [ ! -L "$state/.refresh-rollback" ]
     for file in "$state"/.lkg.srs.new.* "$state"/.lkg-subnets.lst.new.* "$state"/.cache.db.new.*; do
-        [ ! -e "$file" ] && [ ! -L "$file" ] || exit 1
+        if [ "$file" = "${2:-}" ]; then
+            # A paused derive owns exactly this empty private stage.
+            [ -f "$file" ] && [ ! -L "$file" ] && [ ! -s "$file" ] || exit 1
+        else
+            [ ! -e "$file" ] && [ ! -L "$file" ] || exit 1
+        fi
     done
 }
 lease_free() {
@@ -327,14 +332,26 @@ while [ ! -s "$ready" ]; do
     i=$((i + 1))
 done
 if lease_free; then exit 1; fi
+# The real derive wrapper creates its same-directory stage before calling
+# the paused inner function. Require exactly one original, untouched stage.
+stage=
+for file in "$state"/.lkg-subnets.lst.new.*; do
+    [ -z "$stage" ] && [ -f "$file" ] && [ ! -L "$file" ] && [ ! -s "$file" ] || exit 1
+    stage="$file"
+done
+stage_identity=$(ls -id "$stage")
+assert_state old "$stage"
 for op in refresh refresh-test derive-subnets; do
     run ok "$op"
     [ "$rc" -ne 0 ]
     grep -Fq 'refresh lease unavailable (busy or error)' "$tmp/out"
-    assert_state old
+    assert_state old "$stage"
+    [ "$(ls -id "$stage")" = "$stage_identity" ]
+    if lease_free; then exit 1; fi
 done
 ok derive_holds_shared_lease
 finish_refresh
+[ ! -e "$stage" ] && [ ! -L "$stage" ]
 [ "$(cat "$state/lkg-subnets.lst")" = derived-subnets ]
 assert_clean
 run ok refresh

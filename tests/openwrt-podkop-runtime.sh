@@ -502,12 +502,21 @@ if PATH="$tmp/lock-bin:$PATH" PODKOP_GUARD_SKIP_LUCI=1 \
 fi
 grep -Fq 'Guard maintenance lock unavailable' "$tmp/busy"
 test -d /tmp/podkop-guard.lifecycle.lock
-# The held uninstaller owns the same lease as all three public LKG writers.
+# The installed worker above is deliberately only a harmless procd
+# fixture. Invoke the genuine candidate from the read-only bundle here.
+# The held uninstaller must own the kernel lease, not merely its marker.
+test -f /tmp/podkop-guard-refresh.lock/lease
+if (flock -n 6) 6>>/tmp/podkop-guard-refresh.lock/lease; then
+    echo 'FAIL uninstaller did not hold LKG lease' >&2; exit 1
+fi
 for op in refresh refresh-test derive-subnets; do
-    if /usr/bin/podkop-guard "$op" > "$tmp/busy" 2>&1; then
+    if PATH="$tmp/lock-bin:$PATH" sh "$worker" "$op" > "$tmp/busy" 2>&1; then
+        cat "$tmp/busy"
         echo "FAIL $op accepted during uninstall" >&2; exit 1
     fi
-    grep -Fq 'refresh lease unavailable (busy or error)' "$tmp/busy"
+    grep -Fq 'refresh lease unavailable (busy or error)' "$tmp/busy" || {
+        cat "$tmp/busy"; echo "FAIL unexpected refusal for $op" >&2; exit 1
+    }
 done
 test -x /usr/bin/podkop-guard
 test -x /etc/init.d/podkop-guard
