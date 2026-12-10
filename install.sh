@@ -127,8 +127,23 @@ pkg_install() {
     if [ "$PKG_MANAGER" = apk ]; then apk add "$1"; else opkg install "$1"; fi
 }
 
+# UCI commit is package-wide. Never knowingly include somebody else's
+# pending LuCI edits, and fail closed if the pending state is unreadable.
+luci_changes_clean() {
+    local pending
+    pending=$(uci changes luci) || {
+        warn "Cannot inspect pending LuCI changes; deferring integration."
+        return 1
+    }
+    [ -z "$pending" ] || {
+        warn "Pending LuCI changes exist; deferring integration."
+        return 1
+    }
+}
+
 luci_present=0
 luci_commands_ready=0
+luci_install_allowed=0
 if [ "$SKIP_LUCI" != 1 ]; then
     if pkg_installed luci-base || pkg_installed luci-app-commands; then
         luci_present=1
@@ -150,7 +165,9 @@ else
     need_pkg_update=0
     pkg_installed curl || need_pkg_update=1
     pkg_installed jq || need_pkg_update=1
-    if [ "$luci_present" -eq 1 ] && ! pkg_installed luci-app-commands; then
+    if [ "$luci_present" -eq 1 ] && ! pkg_installed luci-app-commands &&
+       luci_changes_clean; then
+        luci_install_allowed=1
         need_pkg_update=1
     fi
     if [ "$need_pkg_update" -eq 1 ]; then
@@ -167,7 +184,7 @@ else
     done
     if [ "$SKIP_LUCI" != 1 ] && pkg_installed luci-app-commands; then
         luci_commands_ready=1
-    elif [ "$luci_present" -eq 1 ]; then
+    elif [ "$luci_install_allowed" -eq 1 ] && luci_changes_clean; then
         if pkg_install luci-app-commands; then
             luci_commands_ready=1
         else
@@ -421,24 +438,30 @@ info "Guard files and service state committed successfully."
 
 # LuCI changes are optional and made only AFTER committing the Guard update.
 # A LuCI failure must not undo a validated worker/init installation.
+# Keep only our own pending edits under the existing private WORK_DIR.
+# -t changes the save path, not the global delta search path.
+luci_uci() { uci -t "$WORK_DIR/luci-delta" "$@"; }
+
 configure_luci_command() {
     local section="$1" name="$2" command="$3" description="$4"
 
-    uci set "luci.${section}=command" || return 1
-    uci set "luci.${section}.name=${name}" || return 1
-    uci set "luci.${section}.command=${command}" || return 1
-    uci set "luci.${section}.param=0" || return 1
-    uci set "luci.${section}.public=0" || return 1
+    luci_uci set "luci.${section}=command" || return 1
+    luci_uci set "luci.${section}.name=${name}" || return 1
+    luci_uci set "luci.${section}.command=${command}" || return 1
+    luci_uci set "luci.${section}.param=0" || return 1
+    luci_uci set "luci.${section}.public=0" || return 1
 
     # Keep a user-customized description on upgrades; only provide a default
     # when the named section did not have one yet.
-    if ! uci -q get "luci.${section}.description" >/dev/null 2>&1; then
-        uci set "luci.${section}.description=${description}" || return 1
+    if ! luci_uci -q get "luci.${section}.description" >/dev/null 2>&1; then
+        luci_uci set "luci.${section}.description=${description}" || return 1
     fi
 }
 
 configure_luci_commands() {
     [ "$luci_commands_ready" -eq 1 ] || return 0
+    luci_changes_clean || return 1
+    mkdir -m 700 "$WORK_DIR/luci-delta" || return 1
 
     configure_luci_command \
         podkop_guard_status \
@@ -464,7 +487,10 @@ configure_luci_commands() {
         '/usr/bin/podkop-guard refresh' \
         'Build, fully validate and save a new persistent LKG.' || return 1
 
-    uci commit luci || return 1
+    # A private save path still reads global deltas. Recheck before commit;
+    # there is no lock against unrelated UCI writers in this small window.
+    luci_changes_clean || return 1
+    luci_uci commit luci || return 1
     return 0
 }
 
@@ -475,6 +501,8 @@ if [ "$luci_commands_ready" -eq 1 ]; then
         warn "Could not configure LuCI Custom Commands; core podkop-guard installation will continue."
         luci_commands_ready=0
     fi
+    # Never revert the shared package. Discard only our private deltas.
+    rm -rf "$WORK_DIR/luci-delta" || warn "Could not remove private LuCI staging directory."
 fi
 
 info "Installed ${TAG} ${VERSION}."

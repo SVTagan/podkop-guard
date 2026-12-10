@@ -25,10 +25,19 @@ cat > "/tmp/pg-e2e/bin/$PG_VM_PKG" <<'SH'
 case "$PG_VM_PKG:$1" in
     apk:info)
         if [ "$2" = -e ]; then
-            case "$3" in curl|jq) printf '%s\n' "$3"; exit 0 ;; esac
+            case "$3" in
+                curl|jq) printf '%s\n' "$3"; exit 0 ;;
+                luci-base|luci-app-commands) [ "${PG_LUCI_FIXTURE:-0}" != 1 ] || exit 0 ;;
+            esac
         fi ;;
     opkg:status)
-        case "$2" in curl|jq) printf 'Package: %s\nStatus: install ok installed\n' "$2"; exit 0 ;; esac ;;
+        case "$2" in
+            curl|jq) printf 'Package: %s\nStatus: install ok installed\n' "$2"; exit 0 ;;
+            luci-base|luci-app-commands)
+                if [ "${PG_LUCI_FIXTURE:-0}" = 1 ]; then
+                    printf 'Package: %s\nStatus: install ok installed\n' "$2"; exit 0
+                fi ;;
+        esac ;;
     *:add|*:install|*:update)
         echo 'UNEXPECTED package write in isolated test' >&2; exit 25 ;;
 esac
@@ -349,4 +358,81 @@ grep -Fxq boot-restore /tmp/pg-e2e/boot.log
 echo PASS_VM_AUTOMATIC_LKG_DEFAULT_RESTORED
 /etc/init.d/podkop-guard stop
 test ! -e /tmp/podkop-guard.lifecycle.lock
+# Real UCI savedir behavior in the disposable guest. No real LuCI package
+# install is needed; only its package-presence query is substituted.
+# Save and restore the original config; do not touch unrelated UCI packages.
+test ! -s /tmp/.uci/luci
+test ! -L /etc/config/luci
+test ! -e /etc/config/luci || cp -p /etc/config/luci /tmp/pg-e2e/luci-original
+cat > /etc/config/luci <<'UCI'
+config core 'other'
+    option value 'original'
+config command 'podkop_guard_status'
+    option description 'custom description'
+UCI
+cp /etc/config/luci /tmp/pg-e2e/luci-before
+uci set luci.other.value=pending
+uci changes luci > /tmp/pg-e2e/luci-pending
+PG_LUCI_FIXTURE=1 sh /mnt/pg-bundle/install.sh >/tmp/pg-e2e/luci.log 2>&1 || {
+    cat /tmp/pg-e2e/luci.log >&2; exit 1
+}
+grep -Fq 'Pending LuCI changes exist' /tmp/pg-e2e/luci.log
+cmp /etc/config/luci /tmp/pg-e2e/luci-before
+uci changes luci > /tmp/pg-e2e/luci-after
+cmp /tmp/pg-e2e/luci-pending /tmp/pg-e2e/luci-after
+# Revert only this laboratory edit, not part of installer behavior.
+uci revert luci.other.value
+
+PG_REAL_UCI=$(command -v uci)
+export PG_REAL_UCI
+cat > /tmp/pg-e2e/bin/uci <<'SH'
+#!/bin/sh
+if [ "$1" = -t ]; then
+    printf '%s\n' "$2" > /tmp/pg-e2e/luci-private
+    case "${PG_LUCI_FAIL:-0}:${3:-}:${4:-}" in
+        1:set:luci.podkop_guard_verify.name=*)
+            "$PG_REAL_UCI" "$@" || exit 7
+            : > /tmp/pg-e2e/luci-injected
+            exit 7 ;;
+    esac
+fi
+exec "$PG_REAL_UCI" "$@"
+SH
+chmod 0755 /tmp/pg-e2e/bin/uci
+PG_LUCI_FIXTURE=1 PG_LUCI_FAIL=1 sh /mnt/pg-bundle/install.sh >/tmp/pg-e2e/luci.log 2>&1 || {
+    cat /tmp/pg-e2e/luci.log >&2; exit 1
+}
+grep -Fq 'Could not configure LuCI Custom Commands' /tmp/pg-e2e/luci.log
+cmp /etc/config/luci /tmp/pg-e2e/luci-before
+pending=$(uci changes luci)
+test -z "$pending"
+test -e /tmp/pg-e2e/luci-injected
+test -s /tmp/pg-e2e/luci-private
+test ! -e "$(cat /tmp/pg-e2e/luci-private)"
+PG_LUCI_FIXTURE=1 sh /mnt/pg-bundle/install.sh >/tmp/pg-e2e/luci.log 2>&1 || {
+    cat /tmp/pg-e2e/luci.log >&2; exit 1
+}
+grep -Fq 'Configured LuCI Custom Commands' /tmp/pg-e2e/luci.log
+pending=$(uci changes luci)
+test -z "$pending"
+test "$(uci get luci.other.value)" = original
+test "$(uci get luci.podkop_guard_status.description)" = 'custom description'
+for pair in status:status verify:verify-lkg test:refresh-test refresh:refresh; do
+    section="luci.podkop_guard_${pair%%:*}"
+    test "$(uci get "$section")" = command
+    test "$(uci get "$section.command")" = "/usr/bin/podkop-guard ${pair#*:}"
+    test "$(uci get "$section.public")" = 0
+    test "$(uci get "$section.param")" = 0
+done
+test ! -e "$(cat /tmp/pg-e2e/luci-private)"
+rm -f /tmp/pg-e2e/bin/uci
+if [ -f /tmp/pg-e2e/luci-original ]; then
+    mv -f /tmp/pg-e2e/luci-original /etc/config/luci
+else
+    rm -f /etc/config/luci
+fi
+test ! -e /tmp/podkop-guard.lifecycle.lock
+test "$(cat /etc/podkop-guard/lkg-marker)" = unchanged-LKG
+! /etc/init.d/podkop-guard running || exit 1
+echo PASS_VM_LUCI_PRIVATE_DELTA
 echo OPENWRT_INSTALLER_E2E_PASS

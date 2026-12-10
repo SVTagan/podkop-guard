@@ -23,10 +23,9 @@ case "$1" in
                 printf 'Status: install user installed\n'
                 exit 0 ;;
             luci-base|luci-app-commands)
-                [ "${MOCK_LUCI:-0}" = 1 ] && {
-                    printf 'Status: install user installed\n'
-                    exit 0
-                }
+                case "$2:${MOCK_LUCI:-0}" in
+                    *:1|luci-base:2) printf 'Status: install user installed\n'; exit 0 ;;
+                esac
                 exit 1 ;;
         esac
         exit 1 ;;
@@ -88,13 +87,45 @@ SH
 
 cat > "$mock/uci" <<'SH'
 #!/bin/sh
+# Model the UCI CLI contract: private savedir still reads shared deltas.
+# Reject accidental shared set/commit/revert, even on failure paths.
+case "$*" in
+    'changes luci')
+        printf 'changes:luci\n' >> "$MOCK_UCI_LOG"
+        cat "$MOCK_LUCI_STATE/pending" || exit 7
+        [ "${MOCK_LUCI_FAULT:-none}" != read_fail ] || exit 7
+        [ ! -e "$MOCK_LUCI_STATE/read-fail" ] || exit 7
+        exit 0 ;;
+esac
+[ "$1" = -t ] || exit 9
+private="$2"
+case "$private" in /tmp/podkop-guard.install.*/luci-delta) ;; *) exit 9 ;; esac
+[ -d "$private" ] && [ ! -L "$private" ] || exit 9
+printf '%s\n' "$private" > "$MOCK_LUCI_STATE/private-path"
+shift 2
 case "$1" in
-    -q) exit 1 ;;
-    set) printf 'set:%s\n' "$2" >> "$MOCK_UCI_LOG"; exit 0 ;;
+    -q)
+        [ "$2" = get ] || exit 9
+        grep -F "$3=" "$MOCK_LUCI_STATE/committed" >/dev/null ;;
+    set)
+        printf 'set:%s\n' "$2" >> "$MOCK_UCI_LOG"
+        printf '%s\n' "$2" >> "$private/luci" || exit 7
+        # A failed write may have emitted a partial delta.
+        case "${MOCK_LUCI_FAULT:-none}:$2" in
+            set_fail:luci.podkop_guard_verify.name=*) exit 7 ;;
+            pending_late:luci.podkop_guard_refresh.name=*)
+                printf 'luci.other.option=late\n' > "$MOCK_LUCI_STATE/pending" ;;
+            read_late:luci.podkop_guard_refresh.name=*)
+                : > "$MOCK_LUCI_STATE/read-fail" ;;
+        esac
+        exit 0 ;;
     commit)
+        [ "$2" = luci ] || exit 9
         printf 'commit:%s\n' "$2" >> "$MOCK_UCI_LOG"
-        [ "${MOCK_LUCI_COMMIT_FAIL:-0}" = 0 ]
-        exit $? ;;
+        [ "${MOCK_LUCI_COMMIT_FAIL:-0}" = 0 ] || exit 7
+        # Model the shared-delta merge: a missed dirty check would commit it.
+        cat "$MOCK_LUCI_STATE/pending" "$private/luci" >> "$MOCK_LUCI_STATE/committed" || exit 7
+        : > "$private/luci" ;;
     *) exit 9 ;;
 esac
 SH
@@ -187,6 +218,7 @@ export MOCK_FIXTURE="$fixture"
 export MOCK_STATE="$tmp/state"
 export MOCK_SERVICE_LOG="$tmp/service.log"
 export MOCK_UCI_LOG="$tmp/uci.log"
+export MOCK_LUCI_STATE="$tmp/luci-state"
 export MOCK_PKG_LOG="$tmp/packages.log"
 export MOCK_PKG_DIR="$tmp/pkg"
 export MOCK_MISSING_JQ=0
@@ -215,6 +247,10 @@ setup() {
     chmod +x "$root/etc/init.d/podkop"
     : > "$MOCK_SERVICE_LOG"
     : > "$MOCK_UCI_LOG"
+    rm -rf "$MOCK_LUCI_STATE"
+    mkdir "$MOCK_LUCI_STATE"
+    : > "$MOCK_LUCI_STATE/pending"
+    printf 'luci.other.option=original\n' > "$MOCK_LUCI_STATE/committed"
     if [ "$old" = 1 ]; then
         mkdir -p "$root/etc/podkop-guard"
         printf 'known-good-lkg-marker\n' > "$root/etc/podkop-guard/lkg-untouched.txt"
@@ -562,7 +598,81 @@ export MOCK_LUCI MOCK_LUCI_COMMIT_FAIL
 [ "$result" -eq 0 ]
 assert_files new
 assert_state 1 1
+# Verify the previous failure case actually reached commit and that the
+# private staging tree, not the shared package, was discarded.
+grep -Fxq 'commit:luci' "$MOCK_UCI_LOG"
+[ "$(cat "$MOCK_LUCI_STATE/committed")" = 'luci.other.option=original' ]
+[ ! -s "$MOCK_LUCI_STATE/pending" ]
+[ -s "$MOCK_LUCI_STATE/private-path" ]
+[ ! -e "$(cat "$MOCK_LUCI_STATE/private-path")" ]
 ok 'luci_optional_failure_does_not_rollback'
+
+# B6.5d: check actual installer decisions, original committed state,
+# shared pending bytes and private staging cleanup.
+export MOCK_LUCI=1 MOCK_LUCI_FAULT=none
+assert_luci_core() {
+    [ "$result" -eq 0 ] || { printf '%s\n' "$output" >&2; exit 1; }
+    assert_files new; assert_state 1 1; assert_lkg; assert_no_stage
+    if [ -f "$MOCK_LUCI_STATE/private-path" ]; then
+        [ ! -e "$(cat "$MOCK_LUCI_STATE/private-path")" ]
+    fi
+}
+for mode in pending_initial read_fail set_fail pending_late read_late; do
+    setup 1 1 1
+    MOCK_LUCI_FAULT="$mode"
+    case "$mode" in
+        pending_initial) printf 'luci.other.option=pending\n' > "$MOCK_LUCI_STATE/pending" ;;
+    esac
+    run_install
+    assert_luci_core
+    [ "$(cat "$MOCK_LUCI_STATE/committed")" = 'luci.other.option=original' ]
+    ! grep -Fxq 'commit:luci' "$MOCK_UCI_LOG" || exit 1
+    case "$mode" in
+        pending_initial|read_fail)
+            ! grep -q '^set:' "$MOCK_UCI_LOG" || exit 1
+            [ ! -e "$MOCK_LUCI_STATE/private-path" ] ;;
+        *) [ -s "$MOCK_LUCI_STATE/private-path" ] ;;
+    esac
+    case "$mode" in
+        pending_initial) [ "$(cat "$MOCK_LUCI_STATE/pending")" = 'luci.other.option=pending' ] ;;
+        pending_late) [ "$(cat "$MOCK_LUCI_STATE/pending")" = 'luci.other.option=late' ] ;;
+        *) [ ! -s "$MOCK_LUCI_STATE/pending" ] ;;
+    esac
+    printf '%s\n' "$output" | grep -Fq 'LuCI integration: unavailable'
+    ok "luci_$mode"
+done
+
+setup 1 1 1
+MOCK_LUCI_FAULT=none
+MOCK_LUCI=2
+printf 'luci.other.option=pending\n' > "$MOCK_LUCI_STATE/pending"
+run_install
+assert_luci_core
+[ ! -s "$MOCK_PKG_LOG" ]
+[ "$(cat "$MOCK_LUCI_STATE/pending")" = 'luci.other.option=pending' ]
+[ "$(cat "$MOCK_LUCI_STATE/committed")" = 'luci.other.option=original' ]
+! grep -q '^set:\|^commit:' "$MOCK_UCI_LOG" || exit 1
+ok luci_pending_defers_optional_package
+
+setup 1 1 1
+MOCK_LUCI=1
+printf 'luci.podkop_guard_status.description=custom description\n' >> "$MOCK_LUCI_STATE/committed"
+run_install
+assert_luci_core
+[ ! -s "$MOCK_LUCI_STATE/pending" ]
+[ "$(grep -c '^commit:luci$' "$MOCK_UCI_LOG")" -eq 1 ]
+[ "$(grep -c '^changes:luci$' "$MOCK_UCI_LOG")" -eq 2 ]
+grep -Fxq 'luci.other.option=original' "$MOCK_LUCI_STATE/committed"
+[ "$(grep -c '^luci.podkop_guard_status.description=' "$MOCK_LUCI_STATE/committed")" -eq 1 ]
+grep -Fxq 'luci.podkop_guard_status.description=custom description' "$MOCK_LUCI_STATE/committed"
+for section in status verify test refresh; do
+    grep -Fxq "luci.podkop_guard_$section=command" "$MOCK_LUCI_STATE/committed"
+    grep -Fxq "luci.podkop_guard_$section.public=0" "$MOCK_LUCI_STATE/committed"
+    grep -Fxq "luci.podkop_guard_$section.param=0" "$MOCK_LUCI_STATE/committed"
+done
+printf '%s\n' "$output" | grep -Fq 'Configured LuCI Custom Commands'
+ok luci_clean_commit_preserves_description
+MOCK_LUCI=0
 
 # Controlled upgrades must be able to leave every LuCI command and
 # the optional luci-app-commands package entirely untouched.
