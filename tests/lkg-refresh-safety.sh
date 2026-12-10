@@ -53,6 +53,7 @@ cat >> "$tmp/worker" <<'SH'
 # Only candidate generation and side-effect-free fixture dependencies are
 # substituted; lock, daemon, refresh, commit and cleanup are the actual code.
 check_requirements() { return 0; }
+community_lists() { printf 'fixture\n'; }
 logger() { printf '%s\n' "$*"; }
 sync() { :; }
 build_ruleset_candidate() {

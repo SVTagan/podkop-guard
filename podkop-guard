@@ -91,6 +91,37 @@ community_lists() {
     uci -q get podkop.main.community_lists 2>/dev/null
 }
 
+# Capture the selected tags only; preserve order and duplicates, but not
+# irrelevant whitespace. Reject partial output from a failed UCI read.
+read_community_lists() (
+    lists="$(community_lists)" || {
+        err "cannot read podkop.main.community_lists"
+        return 1
+    }
+    set -f
+    set -- $lists
+    [ "$#" -gt 0 ] || {
+        err "podkop.main.community_lists is empty"
+        return 1
+    }
+    for tag do
+        validate_tag "$tag" || {
+            err "invalid Community List tag"
+            return 1
+        }
+    done
+    printf '%s\n' "$*"
+)
+
+require_same_community_lists() {
+    local current
+    current="$(read_community_lists)" || return 1
+    [ "$current" = "$1" ] || {
+        err "Community Lists changed during refresh; refusing publication"
+        return 1
+    }
+}
+
 podkop_connection_type() {
     local value
     value="$(uci -q get podkop.main.connection_type 2>/dev/null)"
@@ -271,11 +302,8 @@ build_ruleset_candidate() {
     local lists tag srs json count special_count skipped_cidrs
     local combined canonical roundtrip roundtrip_canonical candidate_srs candidate_subnets
 
-    lists="$(community_lists)"
-    [ -n "$lists" ] || {
-        err "podkop.main.community_lists is empty"
-        return 1
-    }
+    lists="$1"
+    [ -n "$lists" ] || return 1
 
     mkdir -p "$UPDATE_WORK/srs" "$UPDATE_WORK/json" || return 1
 
@@ -359,7 +387,7 @@ build_ruleset_candidate() {
 build_expected_rulesets_json() {
     local output lists
     output="$1"
-    lists="$(community_lists)"
+    lists="$2"
 
     [ -n "$lists" ] || return 1
 
@@ -441,7 +469,7 @@ validate_cache_candidate() {
     log_file="$UPDATE_WORK/cache-test.log"
 
     cp "$candidate" "$test_cache" || return 1
-    build_expected_rulesets_json "$sets_json" || {
+    build_expected_rulesets_json "$sets_json" "$2" || {
         err "cannot build expected remote rule-set list"
         return 1
     }
@@ -554,7 +582,7 @@ build_cache_candidate() {
         return 1
     }
 
-    validate_cache_candidate "$candidate"
+    validate_cache_candidate "$candidate" "$1"
 }
 
 prepare_persistent_file() {
@@ -577,7 +605,7 @@ persist_candidates() {
         err "LKG commit staging unavailable; inspect $backup"
         return 1
     fi
-    persist_candidates_inner "$backup" || rc=$?
+    persist_candidates_inner "$backup" "$1" || rc=$?
     if [ "$rc" -ne 0 ]; then
         if ! persist_rollback "$backup" "$committed" "$cache_touched"; then
             err "LKG rollback incomplete; retained $backup for manual inspection"
@@ -621,6 +649,10 @@ persist_candidates_inner() {
     done
 
     sync || return 1
+    # Recheck after staging and before the first rename or timestamp update.
+    # This is not a lock against external UCI writers.
+    require_same_community_lists "$2" || return 1
+    [ "$STOP_REQUESTED" -eq 0 ] || return 1
     # cache.db remains the last successful-refresh marker.
     for name in $changed; do
         mv -fT "$backup/.$name.new.$$" "$STATE_DIR/$name" || return 1
@@ -651,19 +683,22 @@ persist_rollback() {
 }
 
 refresh_snapshot_inner() {
-    local persist
+    local persist lists
     persist="$1"
 
-    build_ruleset_candidate || return 1
-    build_cache_candidate || return 1
+    lists="$(read_community_lists)" || return 1
+    build_ruleset_candidate "$lists" || return 1
+    build_cache_candidate "$lists" || return 1
     [ "$STOP_REQUESTED" -eq 0 ] || return 1
 
     if [ "$persist" = "1" ]; then
-        persist_candidates || {
+        persist_candidates "$lists" || {
             err "validated candidates could not be committed"
             return 1
         }
     else
+        require_same_community_lists "$lists" || return 1
+        [ "$STOP_REQUESTED" -eq 0 ] || return 1
         log "refresh test passed; persistent LKG was not changed"
     fi
 

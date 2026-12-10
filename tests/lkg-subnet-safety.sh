@@ -121,8 +121,11 @@ for fault in partial sort_fail count_fail metrics_fail codec_fail; do
     ok "refresh_rejects_$fault"
 done
 setup
-run none build_ruleset_candidate
+run none build_ruleset_candidate 'snapshot-a snapshot-b'
 [ "$rc" -eq 0 ]
+[ -s "$UPDATE_WORK/srs/snapshot-a.srs" ]
+[ -s "$UPDATE_WORK/srs/snapshot-b.srs" ]
+[ ! -e "$UPDATE_WORK/srs/fixture.srs" ]
 cmp -s "$UPDATE_WORK/lkg-subnets.lst" "$tmp/expected"
 assert_state "$tmp/old" "$tmp/source.json"
 ok refresh_sorted_deduplicated

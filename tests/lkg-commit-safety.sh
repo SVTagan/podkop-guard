@@ -13,6 +13,9 @@ backup="$STATE_DIR/.refresh-rollback"
 awk '/^prepare_persistent_file\(\) \{/ {emit=1} /^refresh_snapshot_inner\(\) \{/ {emit=0} emit {print}' "$worker" > "$tmp/functions"
 [ "$(grep -c '^persist_.*() {' "$tmp/functions")" -eq 3 ]
 . "$tmp/functions"
+# Configuration is constant in this checked-write/rollback fixture.
+require_same_community_lists() { [ "$1" = fixture ]; }
+STOP_REQUESTED=0
 ensure_state_dir() { mkdir -p "$STATE_DIR"; }
 log() { printf '%s\n' "$*"; }
 warn() { log "$@"; }
@@ -60,7 +63,7 @@ setup() {
 }
 run() {
     PG_FAULT="$1"; sync_count=0; rc=0
-    persist_candidates > "$tmp/out" 2>&1 || rc=$?
+    persist_candidates fixture > "$tmp/out" 2>&1 || rc=$?
 }
 assert_clean() { [ ! -e "$backup" ] && [ ! -L "$backup" ]; }
 assert_set() {
