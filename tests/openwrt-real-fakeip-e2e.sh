@@ -393,14 +393,26 @@ ubus -t 3 call service delete '{"name":"sing-box"}' >/dev/null
 attempt=0
 while :; do
     id=$(proc_identity "$box" || :)
-    [ "${id#* }" = "$box_birth" ] || break
-    [ "$attempt" -lt 8 ] || fail cleanup_live_process
+    # Process exit and removal of the procd service object are separate
+    # events. Require both within the existing bounded cleanup window.
+    initial=$(registered) || fail cleanup_service_query
+    printf '%s\n' "$initial" | jq -e 'type == "object"' >/dev/null ||
+        fail cleanup_service_reply
+    if [ "${id#* }" != "$box_birth" ] &&
+       printf '%s\n' "$initial" | jq -e '(has("sing-box") | not)' >/dev/null &&
+       ! pidof sing-box >/dev/null 2>&1; then
+        break
+    fi
+    if [ "$attempt" -ge 8 ]; then
+        printf 'VM_B6_CLEANUP_PENDING pid=%s identity=%s registration=%s\n' \
+            "$box" "$id" "$initial" >&2
+        [ "${id#* }" != "$box_birth" ] || fail cleanup_live_process
+        printf '%s\n' "$initial" | jq -e '(has("sing-box") | not)' >/dev/null ||
+            fail cleanup_service
+        fail cleanup_any_process
+    fi
     attempt=$((attempt + 1)); sleep 1
 done
-initial=$(registered)
-printf '%s\n' "$initial" | jq -e 'type == "object" and (has("sing-box") | not)' >/dev/null ||
-    fail cleanup_service
-if pidof sing-box >/dev/null 2>&1; then fail cleanup_any_process; fi
 owned=0
 [ ! -e /tmp/podkop-guard-probe.lock/active ] &&
     [ ! -e /tmp/podkop-guard-probe.lock/active.abandoned ] || fail probe_slot_leak
