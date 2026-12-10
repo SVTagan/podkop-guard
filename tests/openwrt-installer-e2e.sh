@@ -9,6 +9,31 @@ set -eu
 test ! -e /etc/init.d/podkop-guard
 test ! -e /usr/bin/podkop-guard
 
+# Stock x86 image has its only NIC configured as LAN without a route.
+# This is disposable QEMU user-mode NAT, never a user-router change.
+guest_if=br-lan
+ip link show "$guest_if" >/dev/null 2>&1 || guest_if=eth0
+ip link set "$guest_if" up
+ip addr add 10.0.2.15/24 dev "$guest_if" 2>/dev/null || true
+ip route replace default via 10.0.2.2 dev "$guest_if"
+mkdir -p /tmp/resolv.conf.d
+printf 'nameserver 10.0.2.3\n' > /tmp/resolv.conf
+printf 'nameserver 10.0.2.3\n' > /tmp/resolv.conf.d/resolv.conf.auto
+echo "VM_NAT_READY interface=$guest_if"
+
+# Provision real tools before installer verification (jq parses real procd replies).
+vm_pkg_update >/tmp/pg-installer-deps.log 2>&1 || {
+    echo "FAIL: $PG_VM_PKG update inside QEMU" >&2
+    cat /tmp/pg-installer-deps.log >&2
+    exit 1
+}
+vm_pkg_install curl jq sing-box uhttpd >>/tmp/pg-installer-deps.log 2>&1 || {
+    echo 'FAIL: installing real VM-only tools' >&2
+    cat /tmp/pg-installer-deps.log >&2
+    exit 1
+}
+vm_pkg_installed jq
+command -v jq >/dev/null
 mkdir -p /tmp/pg-e2e/bin /tmp/pg-e2e/fixture /etc/podkop-guard
 printf 'unchanged-LKG' > /etc/podkop-guard/lkg-marker
 cat > /etc/init.d/podkop <<'SH'
@@ -17,9 +42,8 @@ exit 0
 SH
 chmod 0755 /etc/init.d/podkop
 
-# Use the real package DB except the two fixture dependencies curl/jq.
-# No package writes in transactional installer tests; later suites use
-# the actual packages. Forward all other reads to the real manager.
+# All required packages are now genuinely installed. Keep the fixture
+# package manager's write refusal and optional LuCI presence substitution.
 cat > "/tmp/pg-e2e/bin/$PG_VM_PKG" <<'SH'
 #!/bin/sh
 case "$PG_VM_PKG:$1" in
@@ -148,6 +172,26 @@ assert_old
 ubus call service list '{"name":"podkop-guard"}' | grep -q '"instance1"'
 echo PASS_VM_OLD_PROCD
 
+# Real procd fixture: a malformed snapshot must leave the live pair untouched.
+PG_REAL_UBUS=$(command -v ubus)
+export PG_REAL_UBUS
+cat > /tmp/pg-e2e/bin/ubus <<'SH'
+#!/bin/sh
+if [ "$*" = '-t 5 call service list {"name":"podkop-guard"}' ]; then
+    printf 'invalid JSON\n'
+    exit 0
+fi
+exec "$PG_REAL_UBUS" "$@"
+SH
+chmod 0755 /tmp/pg-e2e/bin/ubus
+if sh /mnt/pg-bundle/install.sh >/tmp/pg-e2e/stop.log 2>&1; then
+    echo 'FAIL: malformed native snapshot accepted' >&2; exit 1
+fi
+rm -f /tmp/pg-e2e/bin/ubus
+grep -Fq 'Invalid Guard service reply' /tmp/pg-e2e/stop.log
+assert_old
+echo PASS_VM_INSTALL_NATIVE_SNAPSHOT_REFUSAL
+
 # Test source refusal and redirect-body refusal on real procd/ash without
 # altering the existing running service or requesting any network access.
 if PODKOP_GUARD_BASE_URL=https://raw.githubusercontent.com/SVTagan/podkop-guard/main \
@@ -194,6 +238,8 @@ done
 # Hold a real installer before staging, not merely a pre-created lock.
 # Both competitors must refuse while the old procd worker stays active.
 test ! -e /tmp/podkop-guard.lifecycle.lock
+old_pid=$(ubus -t 5 call service list '{"name":"podkop-guard"}' | jq -er '.["podkop-guard"].instances.instance1.pid')
+test -d "/proc/$old_pid"
 PG_LOCK_TEST_PAUSE=1 \
     sh /mnt/pg-bundle/install.sh >/tmp/pg-e2e/held-install.log 2>&1 &
 maintenance_pid=$!
@@ -224,6 +270,8 @@ wait "$maintenance_pid" || { cat /tmp/pg-e2e/held-install.log; exit 1; }
 grep -Fq 'Guard files and service state committed successfully' /tmp/pg-e2e/held-install.log
 test ! -e /tmp/podkop-guard.lifecycle.lock
 assert_new
+test ! -d "/proc/$old_pid"
+echo PASS_VM_INSTALL_NATIVE_PID_GONE
 (flock -n 6) 6>>/tmp/podkop-guard-refresh.lock/lease
 echo PASS_VM_INSTALL_LKG_LEASE
 echo PASS_VM_INSTALL_LIFECYCLE_LOCK

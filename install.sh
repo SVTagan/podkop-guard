@@ -38,6 +38,8 @@ TRANSACTION_ACTIVE=0
 TRANSACTION_COMMITTED=0
 ROLLBACK_IN_PROGRESS=0
 KEEP_RECOVERY_FILES=0
+STOP_PIDS=""
+SERVICE_SNAPSHOT=""
 
 info() { printf '[INFO] %s\n' "$*"; }
 warn() { printf '[WARN] %s\n' "$*" >&2; }
@@ -194,7 +196,7 @@ else
     
 fi
 
-for cmd in curl logger nice sort cmp date mktemp grep tail touch sync sed head cp mv chmod tr; do
+for cmd in curl jq ubus logger nice sort cmp date mktemp grep tail touch sync sed head cp mv chmod tr; do
     command -v "$cmd" >/dev/null 2>&1 || fail "$cmd is required."
 done
 date -r "$OPENWRT_RELEASE" +%s >/dev/null 2>&1 ||
@@ -230,14 +232,66 @@ restore_file() {
 service_running() { [ -x "$INIT_DST" ] && "$INIT_DST" running >/dev/null 2>&1; }
 service_enabled() { [ -x "$INIT_DST" ] && "$INIT_DST" enabled >/dev/null 2>&1; }
 
+# Negative init "running" is not proof of process termination.
+# Retain observed native PIDs across a failed stop and rollback retry.
+read_service_snapshot() {
+    local reply
+    reply=$(ubus -t 5 call service list '{"name":"podkop-guard"}') || {
+        warn "Cannot inspect Guard service."
+        return 1
+    }
+    SERVICE_SNAPSHOT=$(printf '%s\n' "$reply" | jq -ers '
+        if length != 1 then error("invalid reply") else .[0] end |
+        if type != "object" then error("invalid reply")
+        elif length == 0 then "absent"
+        elif keys == ["podkop-guard"] and (.["podkop-guard"]|type=="object") then
+            .["podkop-guard"] |
+            if has("instances")|not then "registered"
+            elif (.instances|type)!="object" then error("invalid instances")
+            else "registered" + ([.instances[] |
+                if type!="object" or (.running|type)!="boolean" then error("invalid instance")
+                elif .running then
+                    .pid | if type=="number" and .>1 and .<=2147483647 and floor==. then " " + tostring
+                    else error("invalid pid") end
+                elif has("pid") then error("unexpected stopped pid")
+                else empty end] | join(""))
+            end
+        else error("unexpected service") end
+    ') || {
+        warn "Invalid Guard service reply."
+        return 1
+    }
+}
+remember_service_pids() {
+    local pid
+    [ "$SERVICE_SNAPSHOT" != absent ] || return 0
+    for pid in ${SERVICE_SNAPSHOT#registered}; do
+        case " $STOP_PIDS " in
+            *" $pid "*) ;;
+            *) STOP_PIDS="$STOP_PIDS $pid" ;;
+        esac
+    done
+}
 wait_stopped() {
-    local elapsed=0
-    while [ "$elapsed" -lt 75 ]; do
-        service_running || return 0
+    local elapsed=0 pid alive
+    while :; do
+        read_service_snapshot || return 1
+        remember_service_pids
+        alive=0
+        for pid in $STOP_PIDS; do
+            [ ! -d "/proc/$pid" ] || alive=1
+        done
+        if [ "$SERVICE_SNAPSHOT" = absent ] && [ "$alive" -eq 0 ]; then
+            STOP_PIDS=""
+            return 0
+        fi
+        [ -x "$INIT_DST" ] && [ "$elapsed" -lt 75 ] || {
+            warn "Guard is still registered or running."
+            return 1
+        }
         sleep 1
         elapsed=$((elapsed + 1))
     done
-    return 1
 }
 wait_running() {
     local elapsed=0
@@ -252,8 +306,13 @@ wait_running() {
     return 1
 }
 stop_service() {
-    [ -x "$INIT_DST" ] || return 0
-    "$INIT_DST" stop >/dev/null 2>&1 || return 1
+    read_service_snapshot || return 1
+    remember_service_pids
+    if [ -x "$INIT_DST" ]; then
+        "$INIT_DST" stop >/dev/null 2>&1 || return 1
+    else
+        [ ! -e "$INIT_DST" ] && [ ! -L "$INIT_DST" ] || return 1
+    fi
     wait_stopped
 }
 apply_service_state() {
@@ -375,9 +434,12 @@ if [ "$PREFLIGHT_ONLY" = 1 ]; then
     [ "$worker_here" -eq 0 ] || [ -x "$WORKER_DST" ] || fail "Preflight: worker is not executable."
     running=0
     enabled=0
+    read_service_snapshot || fail "Preflight: cannot inspect Guard service."
+    case "$SERVICE_SNAPSHOT" in 'registered '*) running=1 ;; esac
     if [ "$init_here" -eq 1 ]; then
-        service_running && running=1
         service_enabled && enabled=1
+    else
+        [ "$SERVICE_SNAPSHOT" = absent ] || fail "Preflight: Guard registered without init."
     fi
     info "PREFLIGHT_PASS pkg_manager=$PKG_MANAGER version=$worker_version existing=$init_here running=$running enabled=$enabled"
     info "No installed files, services, UCI, LKG or packages were modified."
@@ -406,18 +468,21 @@ cp "$TMP_INIT" "$STAGE_INIT" && chmod 0755 "$STAGE_INIT" ||
 /bin/sh -n "$STAGE_WORKER" && /bin/sh -n "$STAGE_INIT" ||
     fail "Staged files failed syntax validation."
 
+read_service_snapshot || fail "Cannot inspect existing Guard service; files retained."
+remember_service_pids
 if [ "$EXISTING_INSTALL" -eq 1 ]; then
-    service_running && WAS_RUNNING=1
+    case "$SERVICE_SNAPSHOT" in 'registered '*) WAS_RUNNING=1 ;; esac
     service_enabled && WAS_ENABLED=1
+else
+    [ "$SERVICE_SNAPSHOT" = absent ] ||
+        fail "Guard registered without init; files retained."
 fi
 
 # All preflight and backups complete. From here on EXIT can restore the old
 # files/service, including failures due to an interruption or start failure.
 TRANSACTION_ACTIVE=1
 mkdir -p "$STATE_DIR" || fail "Could not create Guard state directory."
-if [ "$EXISTING_INSTALL" -eq 1 ]; then
-    stop_service || fail "Existing Guard refused to stop; aborting update."
-fi
+stop_service || fail "Guard stop could not be verified; aborting replacement."
 mv -f "$STAGE_WORKER" "$WORKER_DST" || fail "Worker replacement failed."
 [ -z "$TEST_ROOT" ] || [ "${PODKOP_GUARD_TEST_FAILURE:-}" != after_worker ] ||
     fail "Injected failure after worker replacement."

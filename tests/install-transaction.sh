@@ -130,6 +130,46 @@ case "$1" in
 esac
 SH
 
+cat > "$mock/ubus" <<'SH'
+#!/bin/sh
+[ "$*" = '-t 5 call service list {"name":"podkop-guard"}' ] || exit 9
+fault=${MOCK_UBUS_FAULT:-none}
+case "$fault" in
+    after_stop:*)
+        if [ -e "$MOCK_STATE/stopped" ]; then fault=${fault#after_stop:}; else fault=none; fi ;;
+esac
+case "$fault" in
+    error) exit 7 ;;
+    malformed) printf 'not json\n'; exit 0 ;;
+    extra) printf '{}\n{}\n'; exit 0 ;;
+    wrong_service) printf '{"other":{}}\n'; exit 0 ;;
+    bad_instances) printf '{"podkop-guard":{"instances":[]}}\n'; exit 0 ;;
+    bad_pid) printf '{"podkop-guard":{"instances":{"one":{"running":true,"pid":1}}}}\n'; exit 0 ;;
+    bad_running) printf '{"podkop-guard":{"instances":{"one":{"running":"false"}}}}\n'; exit 0 ;;
+    stopped_pid) printf '{"podkop-guard":{"instances":{"one":{"running":false,"pid":2}}}}\n'; exit 0 ;;
+esac
+if [ -e "$MOCK_STATE/running" ]; then
+    pid=${MOCK_NATIVE_PID:-2147483647}
+    if [ "${MOCK_PID_NEW_ONLY:-0}" = 1 ] && ! grep -Fxq 'start:new' "$MOCK_SERVICE_LOG"; then
+        pid=2147483647
+    fi
+    printf '{"podkop-guard":{"instances":{"one":{"running":true,"pid":%s}}}}\n' "$pid"
+elif [ -e "$MOCK_STATE/registered" ]; then
+    printf '{"podkop-guard":{"instances":{"one":{"running":false}}}}\n'
+elif [ -e "$MOCK_STATE/delayed" ]; then
+    rm -f "$MOCK_STATE/delayed"
+    printf '{"podkop-guard":{"instances":{"one":{"running":false}}}}\n'
+else
+    printf '{}\n'
+fi
+SH
+export MOCK_REAL_SLEEP="$(command -v sleep)"
+cat > "$mock/sleep" <<'SH'
+#!/bin/sh
+[ "${MOCK_FAST_SLEEP:-0}" != 1 ] || exit 0
+exec "$MOCK_REAL_SLEEP" "$@"
+SH
+
 cat > "$mock/sing-box" <<'SH'
 #!/bin/sh
 exit 0
@@ -164,16 +204,22 @@ cat > "$fixture/old_init" <<'SH'
 #!/bin/sh
 MODE=old
 case "${1:-}" in
-    running) [ -f "$MOCK_STATE/running" ] ;;
+    running) [ "${MOCK_INIT_RUNNING_ERROR:-none}" != "$MODE" ] && [ -f "$MOCK_STATE/running" ] ;;
     enabled) [ -f "$MOCK_STATE/enabled" ] ;;
     stop)
         printf 'stop:%s\n' "$MODE" >> "$MOCK_SERVICE_LOG"
         [ "${MOCK_INIT_FAIL_STOP:-none}" != "$MODE" ] || exit 7
         rm -f "$MOCK_STATE/running"
+        : > "$MOCK_STATE/stopped"
+        case "${MOCK_STOP_REGISTRATION:-none}" in
+            "$MODE:delayed") : > "$MOCK_STATE/delayed" ;;
+            "$MODE:stuck") : > "$MOCK_STATE/registered" ;;
+        esac
         ;;
     start)
         printf 'start:%s\n' "$MODE" >> "$MOCK_SERVICE_LOG"
         [ "$MODE" != new ] || [ "${MOCK_INIT_FAIL_START_NEW:-0}" = 0 ] || exit 6
+        rm -f "$MOCK_STATE/stopped" "$MOCK_STATE/registered"
         : > "$MOCK_STATE/running"
         ;;
     enable)
@@ -505,6 +551,89 @@ assert_no_stage
 printf '%s\n' "$output" | grep -Fq 'refusing to replace its files during rollback'
 check_retained_backups
 ok 'rollback_refused_stop_preserves_live_new_pair'
+
+
+# Native service queries must fail closed even if init "running" is false.
+for fault in error malformed extra wrong_service bad_instances bad_pid bad_running stopped_pid; do
+    setup 1 1 1
+    export MOCK_UBUS_FAULT="$fault"
+    run_install
+    unset MOCK_UBUS_FAULT
+    [ "$result" -ne 0 ]
+    assert_files old; assert_state 1 1; assert_lkg; assert_no_stage
+    [ ! -s "$MOCK_SERVICE_LOG" ]
+    ok "native_snapshot_refused_$fault"
+done
+
+setup 1 1 1
+export MOCK_INIT_RUNNING_ERROR=old
+run_install
+unset MOCK_INIT_RUNNING_ERROR
+[ "$result" -eq 0 ]
+assert_files new; assert_state 1 1; assert_lkg; assert_no_stage
+ok 'native_running_state_preserved_despite_init_error'
+
+setup 1 1 1
+export MOCK_STOP_REGISTRATION=old:delayed MOCK_FAST_SLEEP=1
+run_install
+unset MOCK_STOP_REGISTRATION MOCK_FAST_SLEEP
+[ "$result" -eq 0 ]
+assert_files new; assert_state 1 1; assert_lkg; assert_no_stage
+[ ! -e "$MOCK_STATE/delayed" ]
+ok 'delayed_registration_disappears_before_upgrade'
+
+for fault in error malformed; do
+    setup 1 1 1
+    export MOCK_UBUS_FAULT="after_stop:$fault"
+    run_install
+    unset MOCK_UBUS_FAULT
+    [ "$result" -ne 0 ]
+    assert_files old; assert_state 0 1; assert_lkg; assert_no_stage
+    check_retained_backups
+    ok "unknown_after_stop_refuses_update_and_rollback_$fault"
+done
+
+for mode in old new; do
+    setup 1 1 1
+    export MOCK_STOP_REGISTRATION="$mode:stuck" MOCK_FAST_SLEEP=1
+    if [ "$mode" = new ]; then export PODKOP_GUARD_TEST_FAILURE=after_start; fi
+    run_install
+    unset MOCK_STOP_REGISTRATION MOCK_FAST_SLEEP PODKOP_GUARD_TEST_FAILURE
+    [ "$result" -ne 0 ]
+    assert_files "$mode"; assert_state 0 1; assert_lkg; assert_no_stage
+    [ -e "$MOCK_STATE/registered" ]
+    check_retained_backups
+    ok "registered_after_stop_refuses_$mode"
+done
+
+# An actual harmless child remains alive after the registration disappears.
+# Evidence from the initial stop must survive the EXIT rollback retry.
+for mode in old new; do
+    setup 1 1 1
+    "$MOCK_REAL_SLEEP" 120 >/dev/null 2>&1 &
+    child=$!
+    export MOCK_NATIVE_PID="$child" MOCK_FAST_SLEEP=1
+    if [ "$mode" = new ]; then
+        export MOCK_PID_NEW_ONLY=1 PODKOP_GUARD_TEST_FAILURE=after_start
+    fi
+    run_install
+    kill "$child" 2>/dev/null || :
+    wait "$child" 2>/dev/null || :
+    unset MOCK_NATIVE_PID MOCK_FAST_SLEEP MOCK_PID_NEW_ONLY PODKOP_GUARD_TEST_FAILURE
+    [ "$result" -ne 0 ]
+    assert_files "$mode"; assert_state 0 1; assert_lkg; assert_no_stage
+    check_retained_backups
+    ok "unregistered_live_pid_refuses_$mode"
+done
+
+setup 0 0 0
+: > "$MOCK_STATE/registered"
+run_install
+[ "$result" -ne 0 ]
+[ ! -e "$root/usr/bin/podkop-guard" ] && [ ! -e "$root/etc/init.d/podkop-guard" ]
+[ ! -s "$MOCK_SERVICE_LOG" ]
+assert_no_stage
+ok 'registered_without_init_refuses_first_install'
 
 setup 1 1 1
 MOCK_COPY_FAIL=restore
