@@ -2,7 +2,8 @@ name: OpenWrt resource baseline (24.10 and 25.12)
 
 # B6.2e.3 comparison: keep the 44ca2e26 baseline workload and guest
 # settings unchanged; compare measurements for the optimized worker.
-# B6.4f: paired old/current comparison on 24.10.5; unchanged 25.12.6 control.
+# B6.4f: paired old/current comparison on 24.10.5; 25.12.6 control.
+# B6.5g: compare the audited worker with the final candidate; same workloads.
 
 on:
   push:
@@ -105,14 +106,15 @@ jobs:
           mkdir vm-input
           cp podkop-guard resource-meter tests/openwrt-vm-common.sh tests/openwrt-real-fakeip-e2e.sh vm-input/
           cp tests/openwrt-resource-setup.sh tests/openwrt-resource-benchmark.sh vm-input/
+          test "$(git hash-object vm-input/podkop-guard)" = ef5088c6e1e3b22ae73dd0d7189df12dea725eeb
           if [ "$VM_RELEASE" = 24.10.5 ]; then
-            baseline=ad51cf951c625b87a28c998ee802e4a4684c75de
+            baseline=139233eba2971463827ebf44801c146b9e88ab70
             git fetch --no-tags --depth=1 origin "$baseline"
-            test "$(git rev-parse "$baseline:podkop-guard")" = 35336b0b4a7c489dcfa1fe7df051d3f44792b8ff
+            test "$(git rev-parse "$baseline:podkop-guard")" = 4293a9ba4a649de235131b5b6be11d71e0bb404c
             git show "$baseline:podkop-guard" > vm-input/pg-old
             cp podkop-guard vm-input/pg-new
-            test "$(git hash-object vm-input/pg-old)" = 35336b0b4a7c489dcfa1fe7df051d3f44792b8ff
-            test "$(git hash-object vm-input/pg-new)" = 4293a9ba4a649de235131b5b6be11d71e0bb404c
+            test "$(git hash-object vm-input/pg-old)" = 4293a9ba4a649de235131b5b6be11d71e0bb404c
+            test "$(git hash-object vm-input/pg-new)" = ef5088c6e1e3b22ae73dd0d7189df12dea725eeb
             sh -n vm-input/pg-old
             sh -n vm-input/pg-new
             chmod 0755 vm-input/pg-old vm-input/pg-new

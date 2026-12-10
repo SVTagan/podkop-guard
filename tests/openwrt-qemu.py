@@ -159,7 +159,8 @@ start_service() {
     run("test -r /mnt/pg-bundle/podkop-guard")
     run("test -r /mnt/pg-bundle/openwrt-real-worker-e2e.sh")
     # Separate setup/deterministic fixtures from deadline and real lifecycle
-    # tests. Preserve the same guest, test order and 12-minute job budget.
+    # tests. Preserve the same guest and test order; the standard workflow
+    # has a 15-minute outer job budget, independent of the phase timeouts.
     # No test is skipped or retried and all runtime probe deadlines are unchanged.
     run(f"{vm_env} sh /mnt/pg-bundle/openwrt-real-worker-e2e.sh core", timeout=210)
     print("QEMU_REAL_WORKER_FIXTURES_E2E_PASS", flush=True)
