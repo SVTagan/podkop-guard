@@ -106,7 +106,7 @@ for command in boot-restore cache-restore; do
     [ "$(LC_ALL=C ls -ldn "$runtime_dir" | awk 'NR==1 {print $1}')" = drwxr-xr-x ]
     ok parent_created
     setup; chmod 0700 "$runtime_dir"; run_restore ok; assert_restored
-    [ "$(LC_ALL=C ls -ldn "$runtime_dir" | awk 'NR==1 {print $1}')" = drwx------
+    [ "$(LC_ALL=C ls -ldn "$runtime_dir" | awk 'NR==1 {print $1}')" = drwx------ ]
     ok private_parent_preserved
     for mode in group_writable world_writable owner_fail inspect_fail; do
         setup
