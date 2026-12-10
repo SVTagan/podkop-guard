@@ -51,9 +51,16 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Install isolated QEMU test dependencies
+        timeout-minutes: 3
         run: |
-          sudo apt-get -qq update
-          sudo apt-get -qq install -y qemu-system-x86 python3-pexpect e2fsprogs
+          set -eu
+          # Serial-only QEMU: do not download optional GUI/audio modules.
+          # Keep apt diagnostics and separate timings for host provisioning.
+          time sudo apt-get -o APT::Update::Error-Mode=any update
+          time sudo apt-get install -y --no-install-recommends qemu-system-x86 python3-pexpect e2fsprogs
+          qemu-system-x86_64 --version
+          /usr/bin/python3 -c 'import pexpect'
+          command -v mkfs.ext4
       - name: Download official OpenWrt ${{ matrix.release }} (x86_64 BIOS ext4)
         env:
           VM_RELEASE: ${{ matrix.release }}
