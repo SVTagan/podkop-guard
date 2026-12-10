@@ -94,7 +94,7 @@ After boot the same service starts a lightweight procd worker:
 - startup grace: 300 seconds;
 - state check: once per hour;
 - successful LKG refresh: no more than once per 24 hours;
-- failed refresh leaves the old LKG untouched and retries one hour later.
+- preparation failures do not publish; handled publication failures trigger checked rollback, with another attempt one hour later unless a commit marker blocks it.
 
 Most of the time the worker sleeps. Heavier `jq`/`sing-box` work runs through `nice -n 10`.
 
@@ -122,7 +122,7 @@ https://github.com/itdoginfo/allow-domains/releases/latest/download/<list>.srs
 
 It first tries a normal `curl` with strict timeouts. If that fails and the main section is in VPN mode, it retries once through the current `podkop.main.interface` using `curl --interface`. Both `podkop.main.connection_type` and `podkop.main.type` are understood for UCI compatibility.
 
-If any required SRS cannot be downloaded, the refresh aborts immediately. Partial snapshots are never accepted.
+If any required SRS cannot be downloaded, refresh aborts before publication. All candidates must pass validation.
 
 Before persistent LKG data is replaced, every stage below must succeed:
 
@@ -316,7 +316,7 @@ In normal operation:
 - one cheap LKG age check per hour;
 - roughly once per day, SRS downloads and several seconds of validation;
 - heavier work runs with reduced CPU priority (`nice -n 10`);
-- flash writes happen only after a fully successful refresh.
+- candidate flash writes start only after successful validation; handled publication errors trigger checked rollback.
 
 If GitHub is unavailable, the worker makes one direct request and at most one VPN retry for the first required file that fails, then sleeps for another hour.
 
@@ -343,6 +343,10 @@ If the Community List set changes while the current LKG is less than 24 hours ol
 VPN download fallback is only used when the `main` section is detected as VPN mode and `podkop.main.interface` is configured.
 
 The `START=98 → Podkop START=99` ordering was verified on the versions listed above. Check init ordering again after major Podkop upgrades.
+
+LKG files are published by separate renames. Checked rollback on handled failures is not a crash-atomic generation guarantee after SIGKILL or power loss. In the experimental version, `status` reports `lkg_commit_marker=present` when `.refresh-rollback` exists (publication is in progress or needs inspection). The marker blocks persistent refresh and derive-subnets and is never removed automatically on an unresolved commit. Cache restore remains best-effort and warns when the marker exists; this is not proof of generation integrity. If the marker exists outside an active refresh, preserve the files and backups for manual inspection before resuming writes.
+
+Restore requires a regular root-owned `/tmp/sing-box` directory without group/world write permission. Before manual restore, stop sing-box and prevent a concurrent start: the final PID check is not a shared lifecycle lock with Podkop.
 
 The project cannot guarantee recovery from a corrupted persistent LKG or future incompatible changes to sing-box cache/rule-set formats.
 

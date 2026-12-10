@@ -724,8 +724,12 @@ acquire_update_lease() {
     return 0
 }
 
+commit_marker_present() {
+    [ -e "$STATE_DIR/.refresh-rollback" ] || [ -L "$STATE_DIR/.refresh-rollback" ]
+}
+
 require_clean_commit() {
-    if [ -e "$STATE_DIR/.refresh-rollback" ] || [ -L "$STATE_DIR/.refresh-rollback" ]; then
+    if commit_marker_present; then
         err "LKG commit staging unavailable; inspect $STATE_DIR/.refresh-rollback"
         return 1
     fi
@@ -871,13 +875,34 @@ derive_subnets() {
     derive_subnets_locked 6>>"$UPDATE_LOCK/lease"
 }
 
-restore_cache_file() {
-    local staged
+# The stock runtime parent is directly below /tmp. Do not follow a
+# substituted directory or trust a directory writable by other users.
+cache_runtime_dir_safe() {
+    local dir="$1" listing uid
+    [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+    listing=$(LC_ALL=C ls -ldn "$dir" 2>/dev/null) || return 1
+    uid=$(id -u) || return 1
+    set -- $listing
+    [ "$#" -ge 4 ] && [ "$3" = "$uid" ] || return 1
+    case "$1" in
+        d[r-][w-][xsS-][r-]-[xsS-][r-]-[xtT-]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 
-    mkdir -p "${CACHE_RUNTIME%/*}" || {
-        err "cache restore failed: cannot create runtime directory"
+restore_cache_file() {
+    local staged dir="${CACHE_RUNTIME%/*}"
+
+    if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
+        mkdir -m 755 "$dir" || {
+            err "cache restore failed: cannot create runtime directory"
+            return 1
+        }
+    fi
+    if ! cache_runtime_dir_safe "$dir"; then
+        err "cache restore failed: unsafe runtime directory"
         return 1
-    }
+    fi
     if [ -L "$CACHE_RUNTIME" ] || { [ -e "$CACHE_RUNTIME" ] && [ ! -f "$CACHE_RUNTIME" ]; }; then
         err "cache restore failed: unexpected runtime cache file type"
         return 1
@@ -890,6 +915,9 @@ restore_cache_file() {
         rm -f "$staged"
         err "cache restore failed: cannot prepare cache snapshot"
         return 1
+    fi
+    if commit_marker_present; then
+        warn "LKG commit marker present; generation may be inconsistent; attempting best-effort cache restore; inspect $STATE_DIR/.refresh-rollback"
     fi
     # Narrow the race with a normal start; this is not a Podkop lifecycle lock.
     if pidof sing-box >/dev/null 2>&1; then
@@ -996,6 +1024,11 @@ status() {
 
     printf 'podkop-guard %s\n' "$VERSION"
     printf 'state_dir=%s\n' "$STATE_DIR"
+    if commit_marker_present; then
+        printf 'lkg_commit_marker=present\n'
+    else
+        printf 'lkg_commit_marker=absent\n'
+    fi
     path="$(configured_cache_path)"
     printf 'podkop_cache_path=%s\n' "$path"
     lists="$(community_lists)"
@@ -2849,7 +2882,7 @@ Commands:
   verify-lkg      Inspect the persistent LKG SRS
   derive-subnets  Rebuild Local Subnet LKG from persistent lkg.srs
   refresh-test    Build and fully validate new candidates without saving them
-  refresh         Build, validate and atomically commit a new persistent LKG
+  refresh         Build, validate and publish LKG with checked rollback
   cache-restore   Manually restore cache while sing-box is stopped
   boot-restore    Safe boot-time cache restore (skips when not applicable)
   watchdog-check  One-shot isolated observe-only local probe (default 8s)
@@ -2863,8 +2896,11 @@ Commands:
   version         Print version
 
 The periodic worker checks once per hour and refreshes no more than once per
-24 hours after a successful snapshot. Failed refreshes never replace the
-current persistent LKG and are retried on the next hourly check.
+24 hours after a successful snapshot. Publication uses separate file renames
+with checked rollback, not a crash-atomic generation. An existing
+.refresh-rollback marker blocks persistent refresh/derive; inspect it before
+further writes. Cache restore remains best-effort and warns if the marker is
+present. Failed refreshes are retried on the next hourly check.
 EOF
 }
 
