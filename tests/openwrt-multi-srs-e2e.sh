@@ -224,11 +224,14 @@ test -s "$COMMIT_STATE/cache.db"
 test "$(LC_ALL=C ls -ldn "$COMMIT_STATE/cache.db" | awk 'NR==1 {print $1}')" = '-rw-------'
 test ! -e "$COMMIT_STATE/.refresh-rollback"
 verify_unchanged
+# Record the exact committed generation while the seed instance is alive.
+# Never manufacture a replacement LKG from the runtime DB after stopping it.
+sha256sum "$COMMIT_STATE/lkg.srs" "$COMMIT_STATE/lkg-subnets.lst" \
+    "$COMMIT_STATE/cache.db" > "$TEST_DIR/boot-lkg.sha256"
 echo PASS_VM_REAL_LKG_COMMIT
 
-# Test the production restore commands against the actual seeded bbolt cache.
-# Simulate a lost runtime cache, not a physical power cycle. No remote HTTP
-# fixture remains available during the subsequent real sing-box startup.
+# Restore the very same Guard-committed generation. Simulate a lost runtime
+# cache, not a physical power cycle; only the four remote SRS URLs are offline.
 kill "$SING_PID"
 wait "$SING_PID" || :
 SING_PID=""
@@ -241,18 +244,50 @@ if curl -4 -fsS --max-time 2 http://127.0.0.1:18877/block.srs \
     echo 'FAIL: SRS fixture server still available' >&2
     exit 1
 fi
-boot_state="$TEST_DIR/boot-lkg"
-mkdir -p "$boot_state"
-cp /tmp/sing-box/cache.db "$boot_state/cache.db"
-test -s "$boot_state/cache.db"
-chmod 0600 "$boot_state/cache.db"
-sha256sum "$boot_state/cache.db" > "$TEST_DIR/boot-lkg.sha256"
-printf 'VM_BOOT_CACHE_BYTES=%s\n' "$(wc -c < "$boot_state/cache.db")"
+sha256sum -c "$TEST_DIR/boot-lkg.sha256"
+printf 'VM_BOOT_CACHE_BYTES=%s\n' "$(wc -c < "$COMMIT_STATE/cache.db")"
+
+# Negative control: the same real config must not start with the runtime
+# cache missing and the remote source unavailable. No native procd respawn
+# here; wait only for this direct child, with a bounded polling interval.
 rm -f /tmp/sing-box/cache.db
-PODKOP_GUARD_DIR="$boot_state" sh /mnt/pg-bundle/podkop-guard boot-restore \
+test ! -e /tmp/sing-box/cache.db && test ! -L /tmp/sing-box/cache.db
+sing-box run -c "$TEST_DIR/seed.json" > "$TEST_DIR/uncached-start.log" 2>&1 &
+SING_PID=$!
+i=0
+while kill -0 "$SING_PID" 2>/dev/null; do
+    if [ "$i" -ge 10 ]; then
+        cat "$TEST_DIR/uncached-start.log" >&2
+        echo 'FAIL: uncached offline instance did not exit' >&2
+        exit 1
+    fi
+    sleep 1
+    i=$((i + 1))
+done
+rc=0
+wait "$SING_PID" || rc=$?
+SING_PID=""
+if [ "$rc" -eq 0 ] ||
+   grep -Fq 'sing-box started' "$TEST_DIR/uncached-start.log" ||
+   ! grep -Fq 'initial rule-set' "$TEST_DIR/uncached-start.log" ||
+   ! grep -Fq '127.0.0.1:18877/' "$TEST_DIR/uncached-start.log"; then
+    cat "$TEST_DIR/uncached-start.log" >&2
+    echo 'FAIL: uncached startup did not fail on the remote rule-set source' >&2
+    exit 1
+fi
+echo PASS_VM_UNCACHED_OFFLINE_START_REJECTED
+
+# Remove any DB produced by the failed attempt. Restore directly from flash.
+rm -f /tmp/sing-box/cache.db
+test ! -e /tmp/sing-box/cache.db && test ! -L /tmp/sing-box/cache.db
+! pidof sing-box >/dev/null 2>&1 || exit 1
+sha256sum -c "$TEST_DIR/boot-lkg.sha256"
+PODKOP_GUARD_DIR="$COMMIT_STATE" sh /mnt/pg-bundle/podkop-guard boot-restore \
     > "$TEST_DIR/boot-restore.log" 2>&1
 grep -Fq 'restored persistent sing-box cache snapshot before Podkop startup' "$TEST_DIR/boot-restore.log"
-cmp -s "$boot_state/cache.db" /tmp/sing-box/cache.db
+cmp -s "$COMMIT_STATE/cache.db" /tmp/sing-box/cache.db
+sha256sum -c "$TEST_DIR/boot-lkg.sha256"
+echo PASS_VM_GUARD_COMMITTED_CACHE_RESTORED
 test "$(LC_ALL=C ls -ldn /tmp/sing-box/cache.db | awk 'NR==1 {print $1}')" = '-rw-------'
 for staged in /tmp/sing-box/.podkop-guard-cache.*; do
     [ ! -e "$staged" ] && [ ! -L "$staged" ] || exit 1
@@ -272,6 +307,14 @@ while ! grep -q 'sing-box started' "$TEST_DIR/restored-start.log"; do
     i=$((i + 1))
 done
 kill -0 "$SING_PID"
+# Confirm the fixture source is still unavailable, and the saved generation
+# remains unchanged even after the restored cache has been opened.
+if curl -4 -fsS --max-time 2 http://127.0.0.1:18877/block.srs \
+    -o "$TEST_DIR/unexpected-download"; then
+    echo 'FAIL: SRS fixture server became available' >&2
+    exit 1
+fi
+sha256sum -c "$TEST_DIR/boot-lkg.sha256"
 echo PASS_VM_COLD_CACHE_OFFLINE_START
 
 # Normal init start when sing-box is already active must not replace the
@@ -284,10 +327,10 @@ cache_inode() {
     printf '%s\n' "$number"
 }
 inode=$(cache_inode)
-PODKOP_GUARD_DIR="$boot_state" sh /mnt/pg-bundle/podkop-guard boot-restore \
+PODKOP_GUARD_DIR="$COMMIT_STATE" sh /mnt/pg-bundle/podkop-guard boot-restore \
     > "$TEST_DIR/live-restore.log" 2>&1
 grep -Fq 'boot restore skipped: sing-box is already running' "$TEST_DIR/live-restore.log"
-if PODKOP_GUARD_DIR="$boot_state" sh /mnt/pg-bundle/podkop-guard cache-restore \
+if PODKOP_GUARD_DIR="$COMMIT_STATE" sh /mnt/pg-bundle/podkop-guard cache-restore \
     > "$TEST_DIR/live-manual.log" 2>&1; then
     echo 'FAIL: manual restore accepted live cache' >&2
     exit 1
